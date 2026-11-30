@@ -284,6 +284,7 @@ Raw `git ls-remote fork card/t_19cbb69d` after the delivery push:
 
 ```
 07a32b4391a12ef6b0622d2f29c8753e57e936e0	refs/heads/card/t_19cbb69d
+75a9b391e90e33711a8af64f48ea685497d735b3	refs/heads/card/t_19cbb69d
 ```
 
 PR: https://github.com/XboxGirl/hermes-agent/pull/1 (base `xboxgirl-local-fixes`; merge is Sirius's only).
