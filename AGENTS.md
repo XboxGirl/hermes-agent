@@ -7,6 +7,15 @@ and every root-to-area chain at 30k, so it loads whole on 128k+ models: long for
 
 **Never give up on the right solution.**
 
+## Session behavior law (the operator's assistant)
+
+Never narrate reasoning through the terminal tool: no `echo "== step"` prefixes, no
+printf/echo derivations inside command strings, no thinking-as-output. Commands are
+commands; explanation belongs in the chat reply between tool calls, not inside the
+command. `execute_code` runs real Python logic only — never as a grep/echo wrapper.
+The visible process is: minimal tool calls, verdict, report. If an `echo "==`
+narration escapes anyway, stop the turn, delete it, and re-run the step clean.
+
 ## What Hermes Is
 
 Hermes is a personal AI agent that runs the same agent core across a CLI, a messaging
