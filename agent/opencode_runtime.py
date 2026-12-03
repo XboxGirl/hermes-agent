@@ -296,7 +296,7 @@ def _mcp_config(instructions_path: Optional[str], task_dir: str = "") -> str:
         env["WT"] = os.path.join(task_dir, "wt")
         env["SCRATCH"] = os.path.join(task_dir, "scratch")
         env["TMPDIR"] = env["TMP"] = env["TEMP"] = os.path.join(task_dir, "tmp")
-        env["BASH_ENV"] = os.path.join(task_dir, "task.env")
+        env["BASH_ENV"] = os.path.join(task_dir, "bash_env.sh")
     # `sys.executable -m` works like the codex runtime: PYTHONPATH carries the
     # Hermes root, and the server's __main__ bootstrap resolves the managed
     # venv/mcp site-packages.
@@ -444,6 +444,10 @@ def _task_env_path(agent, effective_task_id: str) -> str:
     return os.path.join(_data_home(agent, effective_task_id), "task.env")
 
 
+def _task_bash_env_path(agent, effective_task_id: str) -> str:
+    return os.path.join(_data_home(agent, effective_task_id), "bash_env.sh")
+
+
 def _write_task_env(agent, effective_task_id: str) -> None:
     task_dir = _data_home(agent, effective_task_id)
     values = {
@@ -482,13 +486,46 @@ def _write_task_env(agent, effective_task_id: str) -> None:
             os.remove(tmp)
 
 
+def _write_bash_env(agent, effective_task_id: str) -> None:
+    """BASH_ENV wrapper: load task env, then enter the current worktree.
+
+    OpenCode's child cwd is the worktree, but a worker that removes and
+    recreates ``$WT`` leaves the process cwd pointing at a deleted inode.  Every
+    non-interactive bash command starts there; this wrapper makes each command
+    re-enter the current path before running, so callers do not need a manual
+    ``cd "$WT"`` prefix.
+    """
+    path = _task_bash_env_path(agent, effective_task_id)
+    body = (
+        '_hermes_task_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)\n'
+        'if [ -f "$_hermes_task_dir/task.env" ]; then\n'
+        '    . "$_hermes_task_dir/task.env"\n'
+        'fi\n'
+        'if [ -n "${WT:-}" ] && [ -d "$WT" ]; then\n'
+        '    cd "$WT" || true\n'
+        'fi\n'
+        'unset _hermes_task_dir\n'
+    )
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        logger.debug("opencode bash_env.sh write skipped", exc_info=True)
+        with contextlib.suppress(Exception):
+            os.remove(tmp)
+
+
 def _apply_task_dir_env(env: dict, task_dir: str) -> dict:
     task_dir = os.path.abspath(task_dir)
     env["HERMES_TASK_DIR"] = task_dir
     env["WT"] = os.path.join(task_dir, "wt")
     env["SCRATCH"] = os.path.join(task_dir, "scratch")
     env["TMPDIR"] = env["TMP"] = env["TEMP"] = os.path.join(task_dir, "tmp")
-    env["BASH_ENV"] = os.path.join(task_dir, "task.env")
+    env["BASH_ENV"] = os.path.join(task_dir, "bash_env.sh")
     env.setdefault("UV_CACHE_DIR", os.path.expanduser("~/.cache/uv"))
     env.setdefault("PIP_CACHE_DIR", os.path.expanduser("~/.cache/pip"))
     env.setdefault("npm_config_cache", os.path.expanduser("~/.npm"))
@@ -577,6 +614,7 @@ def ensure_task_dir(agent, effective_task_id: str) -> None:
                  _task_tmp_dir(agent, effective_task_id)):
         os.makedirs(path, exist_ok=True)
     _write_task_env(agent, effective_task_id)
+    _write_bash_env(agent, effective_task_id)
     if not os.path.isdir(wt):
         os.makedirs(wt, exist_ok=True)
         return

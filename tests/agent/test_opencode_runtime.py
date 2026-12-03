@@ -299,7 +299,7 @@ def test_apply_task_dir_env_sets_paths(tmp_path):
     assert env["WT"] == task_dir + "/wt"
     assert env["SCRATCH"] == task_dir + "/scratch"
     assert env["TMPDIR"] == env["TMP"] == env["TEMP"] == task_dir + "/tmp"
-    assert env["BASH_ENV"] == task_dir + "/task.env"
+    assert env["BASH_ENV"] == task_dir + "/bash_env.sh"
     assert env["UV_CACHE_DIR"].endswith("/.cache/uv")
     assert env["PIP_CACHE_DIR"].endswith("/.cache/pip")
     assert env["npm_config_cache"].endswith("/.npm")
@@ -315,7 +315,7 @@ def test_mcp_config_scopes_edit_permissions(tmp_path):
     assert env["HERMES_TASK_DIR"] == task_dir
     assert env["WT"] == task_dir + "/wt"
     assert env["TMPDIR"] == task_dir + "/tmp"
-    assert env["BASH_ENV"] == task_dir + "/task.env"
+    assert env["BASH_ENV"] == task_dir + "/bash_env.sh"
     assert cfg["shell"] == "/bin/bash"
     assert cfg["agent"]["build"]["steps"] == rt._OPENCODE_AGENT_STEPS
     edit = cfg["permission"]["edit"]
@@ -386,7 +386,7 @@ def test_make_client_starts_in_worktree(tmp_path, monkeypatch):
     monkeypatch.setattr(rt, "OpencodeACPClient", FakeClient)
     rt._make_client(SimpleNamespace(session_id="s1"), "t_x", lambda *a: None)
     assert seen["cwd"] == str(task_dir / "wt")
-    assert seen["env"]["BASH_ENV"] == str(task_dir / "task.env")
+    assert seen["env"]["BASH_ENV"] == str(task_dir / "bash_env.sh")
 
 
 def test_ensure_task_dir_creates_layout_and_task_env(tmp_path, monkeypatch):
@@ -406,6 +406,24 @@ def test_ensure_task_dir_creates_layout_and_task_env(tmp_path, monkeypatch):
     assert f"TMPDIR={task_dir}/tmp" in task_env
     assert '"$HERMES_TASK_DIR/card.env"' in task_env
     assert "cov.env" not in task_env
+    bash_env = (task_dir / "bash_env.sh").read_text()
+    assert 'cd "$WT"' in bash_env
+    assert 'task.env' in bash_env
+
+
+def test_bash_env_enters_current_worktree(tmp_path, monkeypatch):
+    task_dir = tmp_path / "opencode-data" / "t_x"
+    monkeypatch.setattr(rt, "_data_home", lambda agent, tid: str(task_dir))
+    monkeypatch.setattr(rt, "_resume_enabled", lambda: False)
+    agent = SimpleNamespace(session_id="s1")
+    rt.ensure_task_dir(agent, "t_x")
+    env = dict(os.environ)
+    env["BASH_ENV"] = str(task_dir / "bash_env.sh")
+    result = subprocess.run(
+        ["bash", "-c", "pwd"], cwd="/tmp", env=env,
+        capture_output=True, text=True, check=True,
+    )
+    assert result.stdout.strip() == str(task_dir / "wt")
 
 
 def test_ensure_task_dir_preserves_dirty_worktree(tmp_path, monkeypatch):
