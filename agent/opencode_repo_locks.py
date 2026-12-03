@@ -127,6 +127,46 @@ def _named_repos(body: str) -> set[str]:
     return repos
 
 
+_WRITE_LINE_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:edit|write|patch|apply_patch|modify|delete|remove|rename|move|copy|"
+    r"mkdir|rmdir|touch|truncate)\b"
+    r"|\bsed\s+-i\b|\bperl\s+-i\b|\btee\b|\bcat\s*>|\b(?:>|>>)"
+    r"|\bgit\s+(?:-C\s+\S+\s+)?(?:add|commit|push|merge|rebase|cherry-pick|"
+    r"reset|checkout|switch|clean|apply|am|worktree\s+(?:add|remove)|"
+    r"branch\s+-[dD]|tag)\b"
+    r")"
+)
+_READ_ONLY_LINE_RE = re.compile(
+    r"(?i)(?:read[- ]only|do\s+not\s+(?:edit|write|modify|change)|"
+    r"never\s+(?:edit|write|modify|change)|don['’]t\s+(?:edit|write|modify|change))"
+)
+
+
+def _body_writes_repo(body: str, repo: str) -> bool:
+    """Whether the card body explicitly writes to ``repo``.
+
+    In the per-card task-dir layout, most ``~/projects`` paths in a card body
+    are read-only inputs (assets, disassembly, docs). Locking those serializes
+    independent readers for no safety gain. A repo is treated as writable only
+    when a line naming it also carries an edit/write/git-mutation command and
+    is not explicitly marked read-only.
+    """
+    names = {
+        repo,
+        os.path.basename(repo),
+        repo.replace(os.path.expanduser("~"), "~"),
+    }
+    for line in (body or "").splitlines():
+        if not any(name and name in line for name in names):
+            continue
+        if _READ_ONLY_LINE_RE.search(line):
+            continue
+        if _WRITE_LINE_RE.search(line):
+            return True
+    return False
+
+
 def _worktree_main_root(wt: str) -> str | None:
     """Root of the repository that owns the linked ``wt`` worktree."""
     try:
@@ -173,7 +213,7 @@ def repos_for_task(body: str, workspace: str | None, lock_mode: str | None = Non
             main = _worktree_main_root(wt)
             if main:
                 repos.discard(main)
-            return sorted(repos)
+            return sorted(repo for repo in repos if _body_writes_repo(body, repo))
     if lock_mode == _AUTO and _WORKTREE_HINT_RE.search(body or ""):
         # The card tells the worker to create/use its own worktree: that is the
         # isolation the old lane's repo lock was compensating for.
@@ -181,6 +221,8 @@ def repos_for_task(body: str, workspace: str | None, lock_mode: str | None = Non
     if lock_mode not in (_AUTO, _REPO):
         return []
     repos = _path_repos(body) | _named_repos(body)
+    if lock_mode == _AUTO:
+        repos = {repo for repo in repos if _body_writes_repo(body, repo)}
     return sorted(repos)
 
 

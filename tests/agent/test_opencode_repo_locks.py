@@ -55,6 +55,16 @@ def test_repo_mode_scans_even_worktree_cards(tmp_path, monkeypatch):
     assert locks.repos_for_task(body, str(scratch), "repo") == [str(repo.resolve())]
 
 
+def test_auto_does_not_lock_read_only_legacy_repo(tmp_path, monkeypatch):
+    repo = _git_repo(tmp_path / "projects" / "assets")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(locks, "PROJECTS_ROOT", str(tmp_path / "projects"))
+    monkeypatch.setattr(locks, "OPENCODE_DATA_ROOT", str(tmp_path / "opencode-data"))
+    body = f"Read asset files from {repo}/data; never edit the checkout."
+    assert locks.repos_for_task(body, str(scratch), "auto") == []
+
+
 def test_acquire_and_release(tmp_path, monkeypatch):
     repo = _git_repo(tmp_path / "repo")
     monkeypatch.setattr(locks, "LOCK_DIR", str(tmp_path / "locks"))
@@ -78,6 +88,21 @@ def test_auto_treats_task_dir_worktree_as_per_card(tmp_path, monkeypatch):
     monkeypatch.setattr(locks, "PROJECTS_ROOT", str(tmp_path / "projects"))
     monkeypatch.setattr(locks, "OPENCODE_DATA_ROOT", str(tmp_path / "opencode-data"))
     body = f"edit {repo}/src/f.c and use $HERMES_TASK_DIR/wt"
+    assert locks.repos_for_task(body, str(task_dir), "auto") == []
+
+
+def test_task_dir_card_reads_external_repo_without_lock(tmp_path, monkeypatch):
+    source = _git_repo(tmp_path / "projects" / "source")
+    external = _git_repo(tmp_path / "projects" / "assets")
+    task_dir = tmp_path / "opencode-data" / "t_x"
+    (task_dir / "wt").mkdir(parents=True)
+    subprocess.run(
+        ["git", "-C", str(source), "worktree", "add", str(task_dir / "wt"), "-b", "wt-test", "HEAD"],
+        check=True,
+    )
+    monkeypatch.setattr(locks, "PROJECTS_ROOT", str(tmp_path / "projects"))
+    monkeypatch.setattr(locks, "OPENCODE_DATA_ROOT", str(tmp_path / "opencode-data"))
+    body = f"The asset folder is {external}; read its data files from there."
     assert locks.repos_for_task(body, str(task_dir), "auto") == []
 
 
