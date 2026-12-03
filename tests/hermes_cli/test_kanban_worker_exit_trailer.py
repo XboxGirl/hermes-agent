@@ -103,6 +103,22 @@ def test_violation_budget_trip_holds_until_operator_unblock(kanban_home):
         assert kb.get_task(conn, tid).status == "ready"
 
 
+def test_unblock_resets_protocol_violation_streak(kanban_home):
+    """Operator unblock is a fresh violation budget, not just a status change."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="sticky", assignee="a")
+        for i in range(kbd._PROTOCOL_VIOLATION_FAILURE_LIMIT):
+            _dead_worker_with_log(conn, tid, 72000 + i, 0)
+            kbd.detect_crashed_workers(conn)
+            kb.recompute_ready(conn, failure_limit=10)
+        assert kbd._protocol_violation_streak(conn, tid) == 3
+        assert kb.get_task(conn, tid).status == "blocked"
+
+        time.sleep(1.1)  # make the unblock event strictly newer than the failed runs
+        kb.unblock_task(conn, tid)
+        assert kbd._protocol_violation_streak(conn, tid) == 0
+
+
 def test_plain_budget_trip_still_auto_recovers(kanban_home):
     """A unified-budget trip carries no ``sticky`` marker, so the two recovery paths on main
     survive: raising the dispatcher ``failure_limit`` past the counter promotes the card, and

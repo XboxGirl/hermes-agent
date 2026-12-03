@@ -935,13 +935,23 @@ def _protocol_violation_streak(conn: sqlite3.Connection, task_id: str) -> int:
     the budget counts ONLY protocol violations. Violations are recognized by the
     ``protocol_violation`` run-metadata marker, with the error text as fallback
     for runs recorded before the marker existed.
+
+    An operator ``unblock`` starts a fresh violation budget: only runs that began
+    after the latest unblock event count. Without this, a task that tripped the
+    sticky 3/3 limit could never recover after the underlying bug was fixed.
     """
+    reset_row = conn.execute(
+        "SELECT MAX(created_at) FROM task_events "
+        "WHERE task_id = ? AND kind = 'unblocked'",
+        (task_id,),
+    ).fetchone()
+    reset_at = int((reset_row[0] if reset_row else 0) or 0)
     streak = 0
     rows = conn.execute(
         "SELECT outcome, error, metadata FROM task_runs "
-        "WHERE task_id = ? AND ended_at IS NOT NULL "
+        "WHERE task_id = ? AND ended_at IS NOT NULL AND started_at >= ? "
         "ORDER BY id DESC LIMIT ?",
-        (task_id, _PROTOCOL_VIOLATION_SCAN_LIMIT),
+        (task_id, reset_at, _PROTOCOL_VIOLATION_SCAN_LIMIT),
     ).fetchall()
     for row in rows:
         outcome = row["outcome"] or ""
