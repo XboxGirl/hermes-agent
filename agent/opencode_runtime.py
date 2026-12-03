@@ -1185,30 +1185,47 @@ def run_opencode_acp_turn(
     # still running. Re-prompt the SAME ACP session with the standard stop
     # nudge before projecting/returning. Two nudges are allowed; only after the
     # second silent pause is the turn booked as unfinished for the dispatcher.
+    terminal_before = _opencode_terminal_called(client)
+    logger.info(
+        "opencode terminal gate task=%s stop=%r terminal=%s interrupted=%s error=%r nudges=%s",
+        os.environ.get("HERMES_KANBAN_TASK") or "-",
+        client.stop_reason,
+        terminal_before,
+        bool(getattr(agent, "_interrupt_requested", False)),
+        error,
+        getattr(agent, "_opencode_terminal_nudges", 0),
+    )
     if (
         error is None
         and not getattr(agent, "_interrupt_requested", False)
         and client.stop_reason in ("", "end_turn")
-        and not _opencode_terminal_called(client)
+        and not terminal_before
         and os.environ.get("HERMES_KANBAN_TASK")
     ):
         try:
             from agent.kanban_stop import build_kanban_stop_nudge, kanban_stop_nudge_enabled
 
             nudges = int(getattr(agent, "_opencode_terminal_nudges", 0) or 0)
+            enabled = kanban_stop_nudge_enabled()
+            logger.info("opencode terminal nudge gate enabled=%s attempts=%s", enabled, nudges)
             while (
-                kanban_stop_nudge_enabled()
+                enabled
                 and nudges < 2
                 and not _opencode_terminal_called(client)
             ):
                 nudge = build_kanban_stop_nudge(messages=[], attempts=nudges)
                 if not nudge:
+                    logger.info("opencode terminal nudge %s skipped: builder returned None", nudges + 1)
                     break
                 nudges += 1
                 agent._opencode_terminal_nudges = nudges
+                logger.warning("opencode terminal nudge %s/%s task=%s fired", nudges, 2,
+                               os.environ.get("HERMES_KANBAN_TASK") or "-")
                 client.prompt(nudge)
+                logger.info("opencode terminal nudge %s returned stop=%r terminal=%s", nudges,
+                            client.stop_reason, _opencode_terminal_called(client))
             if (
-                kanban_stop_nudge_enabled()
+                enabled
                 and nudges >= 2
                 and not _opencode_terminal_called(client)
             ):
@@ -1216,6 +1233,7 @@ def run_opencode_acp_turn(
                     "opencode turn ended without a terminal kanban call after "
                     f"{nudges} continuation nudge(s)"
                 )
+                logger.warning("opencode terminal nudge exhausted task=%s", os.environ.get("HERMES_KANBAN_TASK") or "-")
         except Exception as exc:
             error = str(exc)
             logger.warning("opencode terminal continuation failed: %s", exc)
