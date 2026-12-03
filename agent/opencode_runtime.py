@@ -1,0 +1,635 @@
+"""OpenCode ACP runtime — the ``opencode_acp`` api_mode (Path A).
+
+A normal Hermes worker runs this turn loop instead of the OpenAI/Anthropic
+transport: the Hermes dispatcher still owns the card, system prompt, env,
+goal loop and stop gates, while ``opencode acp`` runs the agentic loop.  The
+kanban tool surface is bridged back into opencode through the existing
+``hermes-tools`` MCP server, exactly like the Codex app-server runtime.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, List, Optional
+
+from agent import opencode_repo_locks as repo_locks
+from agent.transports.opencode_acp import (
+    OpencodeACPClient,
+    OpencodeACPError,
+    OpencodeTurnResult,
+    build_opencode_env,
+    project_turn,
+)
+
+logger = logging.getLogger(__name__)
+
+_OPENCODE_DATA_ROOT = os.path.expanduser("~/.hermes/opencode-data")
+_OPENCODE_CACHE_ROOT = os.path.expanduser("~/.hermes/cache/opencode-runtime")
+_HERMES_TOOLS_SERVER = "hermes-tools"
+
+
+def _config() -> dict:
+    try:
+        from hermes_cli.config import load_config
+        return load_config() or {}
+    except Exception:
+        return {}
+
+
+def _model_cfg() -> dict:
+    model = _config().get("model")
+    return model if isinstance(model, dict) else {}
+
+
+def _task_id(agent, effective_task_id: str = "") -> str:
+    """The kanban card id for per-task state, independent of Hermes turn ids."""
+    return (
+        str(os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+        or str(effective_task_id or "").strip()
+        or str(getattr(agent, "session_id", "") or "").strip()
+        or "session"
+    )
+
+
+def _workspace(agent) -> str:
+    for candidate in (
+        os.environ.get("HERMES_KANBAN_WORKSPACE"),
+        os.environ.get("TERMINAL_CWD"),
+        getattr(agent, "terminal_cwd", None),
+        os.getcwd(),
+    ):
+        if candidate and os.path.isdir(candidate):
+            return os.path.abspath(candidate)
+    return os.getcwd()
+
+
+def _task_body(agent, effective_task_id: str) -> str:
+    db_path = os.environ.get("HERMES_KANBAN_DB") or os.path.expanduser("~/.hermes/kanban.db")
+    task_id = _task_id(agent, effective_task_id)
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        try:
+            row = conn.execute("SELECT body FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return str(row[0] or "") if row else ""
+        finally:
+            conn.close()
+    except Exception:
+        return ""
+
+
+_SYSTEM_COMMENT_PREFIXES = ("BLOCKED:", "SCHEDULED:", "HOLD:", "UNBLOCKED:")
+
+
+def _task_instructions(agent, effective_task_id: str) -> str:
+    """Current card title/body/comments, in the same spirit as the old lane prompt."""
+    db_path = os.environ.get("HERMES_KANBAN_DB") or os.path.expanduser("~/.hermes/kanban.db")
+    task_id = _task_id(agent, effective_task_id)
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        try:
+            row = conn.execute(
+                "SELECT title, body, skills FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if row is None:
+                return ""
+            title, body, skills = row
+            comments = conn.execute(
+                "SELECT author, body FROM task_comments WHERE task_id = ? "
+                "ORDER BY created_at ASC, id ASC", (task_id,)
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        return ""
+    parts = [f"Title: {title or ''}"]
+    if body:
+        parts.append(f"Body:\n{body}")
+    if skills:
+        parts.append(f"Skills: {skills}")
+    for author, comment in comments:
+        text = str(comment or "").strip()
+        if text and not text.startswith(_SYSTEM_COMMENT_PREFIXES):
+            parts.append(f"Comment by {author or 'unknown'}:\n{text}")
+    return "\n\n".join(parts).strip()
+
+
+def _card_fingerprint(agent, effective_task_id: str) -> str:
+    instructions = _task_instructions(agent, effective_task_id)
+    return hashlib.sha256(instructions.encode("utf-8")).hexdigest() if instructions else ""
+
+
+def _resume_guard_prompt(agent, effective_task_id: str, *, changed: bool) -> str:
+    if changed:
+        instructions = _task_instructions(agent, effective_task_id)
+        if len(instructions) > 12000:
+            instructions = instructions[:8000] + "\n[...middle elided...]\n" + instructions[-3500:]
+        return (
+            "CARD INSTRUCTIONS CHANGED SINCE YOUR PREVIOUS SESSION.\n"
+            "Your earlier session context is stale where it conflicts with the current card. "
+            "The current card below is authoritative; reconcile any work already done to it.\n\n"
+            "--- CURRENT CARD ---\n"
+            f"{instructions}\n"
+            "--- END CURRENT CARD ---\n\n"
+            "Continue the task from this current card. Call kanban_show() if you need the "
+            "machine-readable task state, comments, or run history."
+        )
+    return (
+        "RESUME CHECK: This is a resumed session for the same card. Before doing any work, "
+        "call kanban_show() with no arguments and confirm the title, body, and comments still "
+        "match what you already know. If anything changed, follow the current card. Then continue."
+    )
+
+
+def _block_card(task_id: str, reason: str) -> None:
+    if not task_id:
+        return
+    hermes_bin = os.environ.get("HERMES_BIN") or "hermes"
+    with contextlib.suppress(Exception):
+        subprocess.run(
+            [hermes_bin, "kanban", "block", task_id, "--reason", reason],
+            capture_output=True, text=True, timeout=60,
+            stdin=subprocess.DEVNULL,
+        )
+
+
+def _ensure_repo_locks(agent, effective_task_id: str) -> None:
+    if getattr(agent, "_opencode_repo_locks", None) is not None:
+        return
+    # Interactive opencode sessions have no card and may live for days in the
+    # gateway; repo locks are only for dispatcher-owned kanban workers.
+    if not os.environ.get("HERMES_KANBAN_TASK"):
+        agent._opencode_repo_locks = []
+        return
+    lock_mode = repo_locks.mode()
+    body = _task_body(agent, effective_task_id) if lock_mode in (repo_locks._REPO, repo_locks._AUTO) else ""
+    repos = repo_locks.repos_for_task(body, _workspace(agent), lock_mode)
+    if not repos:
+        agent._opencode_repo_locks = []
+        return
+
+    def _wait() -> None:
+        fn = getattr(agent, "_touch_activity", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                fn("opencode runtime: waiting for repo lock")
+
+    try:
+        held = repo_locks.acquire_repo_locks(repos, on_wait=_wait)
+    except repo_locks.RepoLockTimeout as exc:
+        _block_card(effective_task_id, f"deferred: {exc}. Another worker is editing "
+                                      f"{', '.join(os.path.basename(r) for r in exc.blocked)}; "
+                                      "unblock to retry once it finishes.")
+        raise
+    agent._opencode_repo_locks = held
+
+
+def _system_prompt(agent) -> str:
+    prompt = getattr(agent, "_cached_system_prompt", None) or ""
+    if getattr(agent, "ephemeral_system_prompt", None):
+        prompt = (prompt + "\n\n" + agent.ephemeral_system_prompt).strip()
+    return prompt
+
+
+def _instructions_path(agent, effective_task_id: str) -> Optional[str]:
+    prompt = _system_prompt(agent)
+    if not prompt.strip():
+        return None
+    key = re.sub(r"[^A-Za-z0-9_.-]", "_", _task_id(agent, effective_task_id))
+    os.makedirs(_OPENCODE_CACHE_ROOT, exist_ok=True)
+    path = os.path.join(_OPENCODE_CACHE_ROOT, f"{key}.instructions.md")
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(prompt)
+        os.replace(tmp, path)
+    except Exception:
+        with contextlib.suppress(Exception):
+            os.remove(tmp)
+        return None
+    return path
+
+
+def _mcp_config(instructions_path: Optional[str]) -> str:
+    env: dict[str, str] = {
+        "HERMES_QUIET": "1",
+        "HERMES_REDACT_SECRETS": "true",
+        # The MCP server must see the dispatcher-owned worker identity, not
+        # a delegate child marker inherited from some parent process.
+        "HERMES_DELEGATED_CHILD_CONTEXT": "",
+    }
+    for key in (
+        "HERMES_HOME", "PYTHONPATH", "HERMES_PROFILE",
+        "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_CLAIM_LOCK",
+        "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT",
+        "HERMES_KANBAN_ROOT", "HERMES_SESSION_SOURCE",
+    ):
+        value = os.environ.get(key)
+        if value:
+            env[key] = value
+    if not env.get("PYTHONPATH"):
+        # The launcher's bootstrap normally exports this; reconstruct it for
+        # embedded hosts so `python -m agent.transports...` can still import.
+        parts = [p for p in sys.path if p and (
+            p.endswith("hermes-agent") or "site-packages" in p)]
+        if parts:
+            env["PYTHONPATH"] = os.pathsep.join(parts)
+    # `sys.executable -m` works like the codex runtime: PYTHONPATH carries the
+    # Hermes root, and the server's __main__ bootstrap resolves the managed
+    # venv/mcp site-packages.
+    cfg: dict[str, Any] = {
+        "mcp": {
+            _HERMES_TOOLS_SERVER: {
+                "type": "local",
+                "command": [sys.executable, "-m", "agent.transports.hermes_tools_mcp_server"],
+                "environment": env,
+                "enabled": True,
+            }
+        }
+    }
+    if instructions_path:
+        cfg["instructions"] = [instructions_path]
+    return json.dumps(cfg)
+
+
+def _data_home(agent, effective_task_id: str) -> str:
+    cfg = _model_cfg()
+    explicit = str(cfg.get("opencode_data_home") or "").strip()
+    if explicit:
+        return os.path.expanduser(explicit)
+    key = re.sub(r"[^A-Za-z0-9_.-]", "_", _task_id(agent, effective_task_id))
+    return os.path.join(_OPENCODE_DATA_ROOT, key)
+
+
+def _state_path(agent, effective_task_id: str) -> str:
+    return os.path.join(_data_home(agent, effective_task_id), "runtime_state.json")
+
+
+def _prompt_hash(prompt: str) -> str:
+    return hashlib.sha256((prompt or "").encode("utf-8")).hexdigest()
+
+
+def _clear_state(agent, effective_task_id: str) -> None:
+    with contextlib.suppress(Exception):
+        os.remove(_state_path(agent, effective_task_id))
+
+
+def _load_state(agent, effective_task_id: str) -> dict:
+    try:
+        with open(_state_path(agent, effective_task_id), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_state(agent, effective_task_id: str, *, session_id: str, prompt: str,
+                stop_reason: str = "", error: Optional[str] = None,
+                card_fingerprint: str = "", resume_disabled: Optional[bool] = None) -> None:
+    try:
+        path = _state_path(agent, effective_task_id)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = {
+            "session_id": session_id,
+            "system_prompt_sha256": _prompt_hash(prompt),
+            "card_fingerprint": card_fingerprint,
+            "resume_disabled": bool(resume_disabled) if resume_disabled is not None else False,
+            "stop_reason": stop_reason,
+            "error": error,
+            "saved_at": int(time.time()),
+            "provider": getattr(agent, "provider", "") or "",
+            "model": getattr(agent, "model", "") or "",
+        }
+        tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.replace(tmp, path)
+    except Exception:
+        logger.debug("opencode runtime state save skipped", exc_info=True)
+
+
+def _as_bool(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _fresh_on_instruction_change() -> bool:
+    """When the card changed and resume is enabled, start a new session instead
+    of resuming the old one with a change notice. Default: resume + notice."""
+    raw = os.environ.get("HERMES_OPENCODE_FRESH_ON_CHANGE")
+    if raw is not None:
+        return _as_bool(raw, False)
+    return _as_bool(_model_cfg().get("opencode_fresh_on_instruction_change"), False)
+
+
+def _resume_enabled() -> bool:
+    # Resume is ON by default now that the card-fingerprint guard exists.
+    raw = os.environ.get("HERMES_OPENCODE_RESUME_SESSIONS")
+    if raw is not None:
+        return _as_bool(raw, True)
+    return _as_bool(_model_cfg().get("opencode_resume_sessions"), True)
+
+
+def _make_client(agent, effective_task_id: str, on_update: Callable[[str, dict], None]) -> OpencodeACPClient:
+    cfg = _model_cfg()
+    config_home = str(cfg.get("opencode_config_home") or "").strip() or None
+    data_home = _data_home(agent, effective_task_id)
+    instructions = _instructions_path(agent, effective_task_id)
+    env = build_opencode_env(
+        config_home=config_home,
+        data_home=data_home,
+        config_content=_mcp_config(instructions),
+    )
+    client = OpencodeACPClient(
+        cwd=_workspace(agent),
+        env=env,
+        opencode_bin=(getattr(agent, "acp_command", None)
+                      or str(cfg.get("opencode_bin") or "").strip() or None),
+        opencode_args=(getattr(agent, "acp_args", None) or None),
+        on_update=on_update,
+        rpc_timeout_secs=0.0,
+    )
+    client.start()
+    return client
+
+
+def _close_client(agent) -> None:
+    client = getattr(agent, "_opencode_client", None)
+    if client is not None:
+        with contextlib.suppress(Exception):
+            client.close()
+    agent._opencode_client = None
+
+
+def _event_bridge(agent) -> Callable[[str, dict], None]:
+    """Forward opencode ACP updates to Hermes' live progress/stream callbacks."""
+    started: dict[str, tuple[str, dict, float]] = {}
+    did_warn = {"value": False}
+
+    def _call(attr: str, *args: Any, **kwargs: Any) -> None:
+        fn = getattr(agent, attr, None)
+        if not callable(fn):
+            return
+        with contextlib.suppress(Exception):
+            fn(*args, **kwargs)
+
+    def on_update(kind: str, update: dict) -> None:
+        _call("_touch_activity", f"opencode acp: {kind}")
+        if kind == "agent_message_chunk":
+            content = update.get("content") or {}
+            if isinstance(content, dict) and content.get("type") == "text":
+                text = str(content.get("text") or "")
+                if text:
+                    _call("_fire_stream_delta", text)
+            return
+        if kind == "agent_thought_chunk":
+            content = update.get("content") or {}
+            if isinstance(content, dict) and content.get("type") == "text":
+                text = str(content.get("text") or "")
+                if text:
+                    _call("_fire_reasoning_delta", text)
+            return
+        if kind not in ("tool_call", "tool_call_update"):
+            return
+        tcid = str(update.get("toolCallId") or "")
+        name = str(update.get("name") or update.get("title") or update.get("kind") or "tool")
+        status = str(update.get("status") or "")
+        raw_in = update.get("rawInput") if isinstance(update.get("rawInput"), dict) else {}
+        if not tcid:
+            return
+        if tcid not in started:
+            started[tcid] = (name, raw_in, time.monotonic())
+            _call("tool_progress_callback", "tool.started", name, update.get("title"), raw_in)
+            _call("tool_start_callback", f"opencode_{tcid}", name, raw_in)
+        if status in ("completed", "failed", "error", "cancelled"):
+            prior = started.pop(tcid, None)
+            result = update.get("rawOutput")
+            is_error = status in ("failed", "error", "cancelled")
+            duration = (time.monotonic() - prior[2]) if prior else None
+            _call("tool_progress_callback", "tool.completed", name, None, None,
+                  duration=duration, is_error=is_error, result=result)
+            _call("tool_complete_callback", f"opencode_{tcid}", name,
+                  prior[1] if prior else raw_in, result)
+
+    return on_update
+
+
+def _ensure_client(agent, effective_task_id: str, on_update: Callable[[str, dict], None]) -> OpencodeACPClient:
+    prompt = _system_prompt(agent)
+    client = getattr(agent, "_opencode_client", None)
+    stored_prompt = getattr(agent, "_opencode_system_prompt", None)
+    stored_sid = str(getattr(agent, "_opencode_session_id", "") or "")
+    resume_enabled = _resume_enabled()
+    if client is None and not stored_sid:
+        state = _load_state(agent, effective_task_id)
+        current_fp = _card_fingerprint(agent, effective_task_id)
+        if resume_enabled and state.get("session_id") and not state.get("resume_disabled"):
+            is_kanban = bool(os.environ.get("HERMES_KANBAN_TASK"))
+            if state.get("system_prompt_sha256") != _prompt_hash(prompt):
+                pass  # system prompt changed: old identity is stale
+            elif not is_kanban:
+                # Interactive session: resume normally; there is no card body
+                # fingerprint or change notice to apply.
+                stored_sid = str(state["session_id"])
+                agent._opencode_session_id = stored_sid
+            elif current_fp and state.get("card_fingerprint") == current_fp:
+                stored_sid = str(state["session_id"])
+                agent._opencode_session_id = stored_sid
+                agent._opencode_resume_preamble = _resume_guard_prompt(
+                    agent, effective_task_id, changed=False)
+            else:
+                # Same system prompt but the card changed (or predates
+                # fingerprinting). Default: keep the session and inject the
+                # current card as a change notice; fresh_on_change opts into
+                # discarding the old context.
+                agent._opencode_resume_preamble = _resume_guard_prompt(
+                    agent, effective_task_id, changed=True)
+                if not _fresh_on_instruction_change():
+                    stored_sid = str(state["session_id"])
+                    agent._opencode_session_id = stored_sid
+    if client is not None and getattr(getattr(client, "_stop", None), "is_set", lambda: False)():
+        # The ACP child died between turns; respawn and resume the stored
+        # session instead of failing the next prompt on a dead transport.
+        _close_client(agent)
+        client = None
+    if client is not None and stored_prompt is not None and stored_prompt != prompt:
+        # Hermes' composed system prompt changed (memory/skills/model): start a
+        # fresh opencode session instead of layering a stale identity.
+        _close_client(agent)
+        client = None
+        agent._opencode_session_id = ""
+        stored_sid = ""
+    if client is None:
+        if not stored_sid:
+            # No resume: remove the prior run's pointer before starting fresh
+            # (open logs/D bic stay for forensics; only the resume state is gone).
+            _clear_state(agent, effective_task_id)
+        client = _make_client(agent, effective_task_id, on_update)
+        if stored_sid:
+            with contextlib.suppress(Exception):
+                client.resume_session(stored_sid)
+        if not client.session_id:
+            client.new_session()
+        agent._opencode_client = client
+        agent._opencode_session_id = client.session_id
+        agent._opencode_system_prompt = prompt
+        agent._opencode_card_fingerprint = _card_fingerprint(agent, effective_task_id)
+        agent._opencode_state_resume_disabled = not resume_enabled
+        _save_state(
+            agent, effective_task_id, session_id=client.session_id, prompt=prompt,
+            card_fingerprint=agent._opencode_card_fingerprint,
+            resume_disabled=agent._opencode_state_resume_disabled,
+        )
+        model = str(_model_cfg().get("opencode_model") or "").strip()
+        if model:
+            with contextlib.suppress(Exception):
+                client.set_model(model)
+    return client
+
+
+def _record_usage(agent, usage: dict, messages: List[Dict[str, Any]]) -> dict:
+    """Best-effort Hermes token accounting from the ACP usage series."""
+    try:
+        agent.session_api_calls += 1
+    except Exception:
+        pass
+    if not usage:
+        return {}
+    turn_usage = {
+        "inputTokens": int(usage.get("input") or 0),
+        "outputTokens": int(usage.get("output") or 0),
+        "totalTokens": int(usage.get("total") or 0),
+    }
+    try:
+        from agent.codex_runtime import _record_codex_app_server_usage
+        return _record_codex_app_server_usage(
+            agent, SimpleNamespace(token_usage_last=turn_usage, model_context_window=None),
+            messages=messages)
+    except Exception:
+        logger.debug("opencode usage recording skipped", exc_info=True)
+        return {}
+
+
+def _turn_result(
+    agent, turn: OpencodeTurnResult, messages: List[Dict[str, Any]],
+    *, interrupted: bool, error: Optional[str], usage_result: dict,
+) -> Dict[str, Any]:
+    completed = not interrupted and error is None and turn.stop_reason in ("", "end_turn")
+    if not interrupted and error is None and turn.stop_reason not in ("", "end_turn"):
+        error = f"opencode stopReason={turn.stop_reason!r}"
+        completed = False
+    return {
+        "final_response": turn.final_text,
+        "messages": messages,
+        "api_calls": 1,
+        "completed": completed,
+        "partial": not completed,
+        "interrupted": interrupted,
+        "error": error,
+        "opencode_session_id": turn.session_id,
+        **usage_result,
+    }
+
+
+def run_opencode_acp_turn(
+    agent,
+    *,
+    user_message: str,
+    original_user_message: Any,
+    messages: List[Dict[str, Any]],
+    effective_task_id: str,
+    should_review_memory: bool = False,
+) -> Dict[str, Any]:
+    """Hand one turn to ``opencode acp`` and project its result into ``messages``.
+
+    Returns the same result shape as the chat_completions loop.  The user
+    message is already in ``messages``; never append it again.
+    """
+    on_update = _event_bridge(agent)
+    try:
+        _ensure_repo_locks(agent, effective_task_id)
+    except repo_locks.RepoLockTimeout as exc:
+        return _turn_result(
+            agent, OpencodeTurnResult(error=str(exc)), messages,
+            interrupted=False, error=str(exc), usage_result={})
+    try:
+        client = _ensure_client(agent, effective_task_id, on_update)
+    except Exception as exc:
+        logger.exception("opencode acp session start failed")
+        _close_client(agent)
+        return _turn_result(
+            agent, OpencodeTurnResult(error=str(exc)), messages,
+            interrupted=False, error=str(exc), usage_result={})
+
+    if getattr(agent, "_interrupt_requested", False):
+        with contextlib.suppress(Exception):
+            client.cancel()
+        agent.clear_interrupt() if hasattr(agent, "clear_interrupt") else None
+        return _turn_result(
+            agent, OpencodeTurnResult(stop_reason="cancelled", session_id=client.session_id),
+            messages, interrupted=True, error=None, usage_result={})
+
+    stop_monitor = threading.Event()
+
+    def _monitor() -> None:
+        while not stop_monitor.wait(0.5):
+            if getattr(agent, "_interrupt_requested", False):
+                with contextlib.suppress(Exception):
+                    client.cancel()
+                return
+
+    monitor = threading.Thread(target=_monitor, daemon=True, name="opencode-acp-interrupt")
+    monitor.start()
+    error: Optional[str] = None
+    prompt_text = user_message or ""
+    preamble = getattr(agent, "_opencode_resume_preamble", None)
+    if preamble:
+        agent._opencode_resume_preamble = None
+        prompt_text = f"{preamble}\n\n{prompt_text}"
+    try:
+        client.prompt(prompt_text)
+    except Exception as exc:
+        error = str(exc)
+        logger.warning("opencode acp turn failed: %s", exc)
+    finally:
+        stop_monitor.set()
+
+    turn = project_turn(client)
+    if error and not turn.final_text:
+        turn.error = error
+    interrupted = bool(getattr(agent, "_interrupt_requested", False)) or turn.stop_reason == "cancelled"
+    if interrupted and hasattr(agent, "clear_interrupt"):
+        with contextlib.suppress(Exception):
+            agent.clear_interrupt()
+
+    projected = messages
+    if turn.final_text or turn.updates:
+        assistant: dict[str, Any] = {"role": "assistant", "content": turn.final_text or ""}
+        projected.append(assistant)
+
+    usage_result = _record_usage(agent, turn.usage, projected)
+    _save_state(
+        agent, effective_task_id,
+        session_id=getattr(agent, "_opencode_session_id", "") or turn.session_id,
+        prompt=_system_prompt(agent), stop_reason=turn.stop_reason, error=error,
+        card_fingerprint=getattr(agent, "_opencode_card_fingerprint", ""),
+        resume_disabled=getattr(agent, "_opencode_state_resume_disabled", None),
+    )
+    if error:
+        _close_client(agent)
+    return _turn_result(
+        agent, turn, projected, interrupted=interrupted, error=error,
+        usage_result=usage_result)

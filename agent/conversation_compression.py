@@ -4102,7 +4102,18 @@ def compress_context(
     # compression.codex_app_server_auto). Memory handoff is Hermes-only: no native
     # summary prompt to inject into. `is True`: MagicMock attributes are truthy.
     checkpoint_required = getattr(agent, "compression_checkpoint_required", False) is True
-    if getattr(agent, "api_mode", None) == "codex_app_server":
+    _api_mode = getattr(agent, "api_mode", None)
+    if _api_mode == "opencode_acp":
+        if checkpoint_required:
+            raise _checkpoint_blocked(
+                "opencode_acp owns the authoritative thread and does not expose a truthful pre-compaction transcript boundary"
+            )
+        # opencode keeps and compacts its own session; Hermes' replay history is
+        # not the model context, so a Hermes summary would be pointless (and a
+        # second compactor).
+        logger.info("Skipping Hermes compression for opencode_acp; opencode owns its session")
+        return messages, _existing_system_prompt(agent, system_message)
+    if _api_mode == "codex_app_server":
         if checkpoint_required:
             raise _checkpoint_blocked(
                 "codex_app_server owns the authoritative thread and does not expose a truthful pre-compaction transcript boundary"

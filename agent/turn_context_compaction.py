@@ -149,6 +149,10 @@ def _idle_compaction(
     wall-clock gap since ``_last_activity_ts``; a cheap gap check gates the estimate."""
     from agent import turn_context as _tc
 
+    # opencode ACP owns its session/context and compacts it itself; Hermes must
+    # not start a second idle summarisation pass over its thin replay history.
+    if getattr(agent, "api_mode", None) == "opencode_acp":
+        return
     messages = out.messages
     _idle_after = getattr(agent, "compression_idle_compact_after_seconds", 0)
     if not (agent.compression_enabled and _idle_after > 0 and messages):
@@ -263,7 +267,9 @@ def _preflight_compression(
     _preflight_deferred = not getattr(agent, "_request_pressure_anchored", False) and getattr(
         _compressor, "should_defer_preflight_to_real_usage", lambda _tokens: False
     )(_preflight_tokens)
-    _codex_native_auto = _codex_native_auto_compaction(agent)
+    _codex_native_auto = _codex_native_auto_compaction(agent) or (
+        getattr(agent, "api_mode", None) == "opencode_acp"
+    )
 
     if not _preflight_deferred:
         # Display-only seed: a real provider reading wins and the -1 sentinel stays
@@ -298,9 +304,11 @@ def _preflight_compression(
             _compress_block_reason = f"cooldown:{_cooldown_secs:.0f}"
     elif _codex_native_auto:
         logger.info(
-            "Skipping Hermes preflight compression for codex app-server "
-            "(mode=%s); Hermes will not start thread compaction here.",
-            getattr(agent, "codex_app_server_auto_compaction", "native"),
+            "Skipping Hermes preflight compression for %s "
+            "(mode=%s); the external agent owns thread compaction.",
+            getattr(agent, "api_mode", "unknown"),
+            (getattr(agent, "codex_app_server_auto_compaction", "native")
+             if getattr(agent, "api_mode", None) == "codex_app_server" else "external"),
         )
     else:
         _should_compress_now = _compressor.should_compress(_preflight_tokens)

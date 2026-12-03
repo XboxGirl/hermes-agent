@@ -272,6 +272,17 @@ def _is_external_process_provider(provider: str) -> bool:
 def _resolve_external_process_runtime(provider: str, requested_provider: str) -> Dict[str, Any]:
     rp = _rp()
     creds = rp.resolve_external_process_provider_credentials(provider)
-    return rp._runtime(provider, "chat_completions", creds.get("base_url", "").rstrip("/"), creds.get("api_key", ""),
+    # External-process providers may advertise their own runtime dialect (the
+    # opencode ACP runtime is api_mode=opencode_acp; copilot-acp stays on
+    # chat_completions). Fall back to chat_completions for profiles that do
+    # not declare one.
+    api_mode = "chat_completions"
+    try:
+        from providers import get_provider_profile
+        profile = get_provider_profile(provider)
+        api_mode = str(getattr(profile, "api_mode", "") or "").strip() or api_mode
+    except Exception:
+        pass
+    return rp._runtime(provider, api_mode, creds.get("base_url", "").rstrip("/"), creds.get("api_key", ""),
                        command=creds.get("command", ""), args=list(creds.get("args") or []),
                        source=creds.get("source", "process"), requested_provider=requested_provider)

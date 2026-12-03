@@ -1637,6 +1637,16 @@ def _run_conversation_turn(
         s.api_call_count = int(codex_result.get("api_calls") or 0)
         s.active_system_prompt = _sync_failover_system_message(agent, None, s.active_system_prompt)
 
+    # Opt-in external-agent runtime: opencode owns its own tool loop, while
+    # Hermes keeps the worker identity, system prompt, env and kanban tools
+    # (bridged over the hermes-tools MCP server).
+    if agent.api_mode == "opencode_acp":
+        return agent._run_opencode_acp_turn(
+            user_message=s.user_message, original_user_message=s.original_user_message,
+            messages=s.messages, effective_task_id=s.effective_task_id,
+            should_review_memory=s._should_review_memory,
+        )
+
     while (s.api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
         if _run_phase(begin_iteration, agent, s).action == "break":
             break
