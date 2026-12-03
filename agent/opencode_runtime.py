@@ -15,6 +15,8 @@ import json
 import logging
 import os
 import re
+import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -36,6 +38,19 @@ logger = logging.getLogger(__name__)
 
 _OPENCODE_DATA_ROOT = os.path.expanduser("~/.hermes/opencode-data")
 _OPENCODE_CACHE_ROOT = os.path.expanduser("~/.hermes/cache/opencode-runtime")
+# Shared package/tool caches that cards may write. Keep these narrow: they are
+# the expensive, reusable caches; per-card build outputs stay under the task dir.
+_OPENCODE_SHARED_WRITE_CACHES = (
+    "~/.cache/ccache-dr360",
+    "~/.cache/uv",
+    "~/.cache/pip",
+    "~/.npm",
+    "~/.cache/node-gyp",
+    "~/.nuget",
+    "~/.local/share/NuGet",
+    "~/.dotnet",
+    "~/.templateengine",
+)
 _HERMES_TOOLS_SERVER = "hermes-tools"
 
 
@@ -173,7 +188,7 @@ def _ensure_repo_locks(agent, effective_task_id: str) -> None:
         return
     lock_mode = repo_locks.mode()
     body = _task_body(agent, effective_task_id) if lock_mode in (repo_locks._REPO, repo_locks._AUTO) else ""
-    repos = repo_locks.repos_for_task(body, _workspace(agent), lock_mode)
+    repos = repo_locks.repos_for_task(body, _data_home(agent, effective_task_id), lock_mode)
     if not repos:
         agent._opencode_repo_locks = []
         return
@@ -203,14 +218,18 @@ def _system_prompt(agent) -> str:
 
 _OPENCODE_LANE_GUIDANCE = (
     "\n\n## OpenCode lane execution guidance\n"
-    "Long-running work (builds, full test batteries, code generation, encoders, "
-    "large searches) must run in the BACKGROUND, not as one blocking foreground "
-    "command. Start it detached (`nohup ... > /tmp/opencode/<name>.log 2>&1 &` "
-    "or `setsid ...`), keep the turn responsive, poll the log with short "
-    "commands, and call `kanban_heartbeat(note=...)` between polls. This keeps "
-    "your kanban claim alive and lets you report progress. Do not run a single "
-    "foreground command for hours; if it truly cannot be backgrounded, "
-    "heartbeat before starting it and keep the foreground window short."
+    "Your card home is `$HERMES_TASK_DIR`. Source `$HERMES_TASK_DIR/task.env` for "
+    "`WT`, `SCRATCH`, and `TMPDIR`. Write files only under `$HERMES_TASK_DIR` "
+    "(including `$WT`, `$SCRATCH`, and `$TMPDIR`); writes anywhere else are denied "
+    "and cost a turn. Long-running work (builds, full test batteries, "
+    "code generation, encoders, large searches) must run in the BACKGROUND, not as "
+    "one blocking foreground command. Start it detached with its log under "
+    "`$TMPDIR` or `$SCRATCH` (e.g. `nohup ... > \"$TMPDIR/<name>.log\" 2>&1 &` or "
+    "`setsid ...`), keep the turn responsive, poll the log with short commands, and "
+    "call `kanban_heartbeat(note=...)` between polls. This keeps your kanban claim "
+    "alive and lets you report progress. Do not run a single foreground command for "
+    "hours; if it truly cannot be backgrounded, heartbeat before starting it and "
+    "keep the foreground window short."
 )
 
 
@@ -238,7 +257,7 @@ def _instructions_path(agent, effective_task_id: str) -> Optional[str]:
     return path
 
 
-def _mcp_config(instructions_path: Optional[str]) -> str:
+def _mcp_config(instructions_path: Optional[str], task_dir: str = "") -> str:
     env: dict[str, str] = {
         "HERMES_QUIET": "1",
         "HERMES_REDACT_SECRETS": "true",
@@ -262,6 +281,12 @@ def _mcp_config(instructions_path: Optional[str]) -> str:
             p.endswith("hermes-agent") or "site-packages" in p)]
         if parts:
             env["PYTHONPATH"] = os.pathsep.join(parts)
+    if task_dir:
+        task_dir = os.path.abspath(task_dir)
+        env["HERMES_TASK_DIR"] = task_dir
+        env["WT"] = os.path.join(task_dir, "wt")
+        env["SCRATCH"] = os.path.join(task_dir, "scratch")
+        env["TMPDIR"] = env["TMP"] = env["TEMP"] = os.path.join(task_dir, "tmp")
     # `sys.executable -m` works like the codex runtime: PYTHONPATH carries the
     # Hermes root, and the server's __main__ bootstrap resolves the managed
     # venv/mcp site-packages.
@@ -277,6 +302,13 @@ def _mcp_config(instructions_path: Optional[str]) -> str:
     }
     if instructions_path:
         cfg["instructions"] = [instructions_path]
+    if task_dir:
+        edit_rules: dict[str, str] = {"*": "deny"}
+        for suffix in ("/*", "/**", "/**/*"):
+            edit_rules[task_dir + suffix] = "allow"
+        for cache in _OPENCODE_SHARED_WRITE_CACHES:
+            edit_rules[os.path.expanduser(cache) + "/*"] = "allow"
+        cfg["permission"] = {"edit": edit_rules}
     return json.dumps(cfg)
 
 
@@ -361,18 +393,191 @@ def _resume_enabled() -> bool:
     return _as_bool(_model_cfg().get("opencode_resume_sessions"), True)
 
 
+def _task_wt_dir(agent, effective_task_id: str) -> str:
+    return os.path.join(_data_home(agent, effective_task_id), "wt")
+
+
+def _task_scratch_dir(agent, effective_task_id: str) -> str:
+    return os.path.join(_data_home(agent, effective_task_id), "scratch")
+
+
+def _task_tmp_dir(agent, effective_task_id: str) -> str:
+    return os.path.join(_data_home(agent, effective_task_id), "tmp")
+
+
+def _task_env_path(agent, effective_task_id: str) -> str:
+    return os.path.join(_data_home(agent, effective_task_id), "task.env")
+
+
+def _write_task_env(agent, effective_task_id: str) -> None:
+    task_dir = _data_home(agent, effective_task_id)
+    values = {
+        "HERMES_TASK_DIR": task_dir,
+        "WT": _task_wt_dir(agent, effective_task_id),
+        "SCRATCH": _task_scratch_dir(agent, effective_task_id),
+        "TMPDIR": _task_tmp_dir(agent, effective_task_id),
+        "TMP": _task_tmp_dir(agent, effective_task_id),
+        "TEMP": _task_tmp_dir(agent, effective_task_id),
+        "TASK": _task_id(agent, effective_task_id),
+        "HERMES_KANBAN_TASK": os.environ.get("HERMES_KANBAN_TASK", ""),
+        "HERMES_KANBAN_WORKSPACE": os.environ.get("HERMES_KANBAN_WORKSPACE", ""),
+        "HERMES_KANBAN_BRANCH": os.environ.get("HERMES_KANBAN_BRANCH", ""),
+    }
+    body = "\n".join(
+        f"export {key}={shlex.quote(str(value))}"
+        for key, value in values.items() if value
+    ) + "\n"
+    path = _task_env_path(agent, effective_task_id)
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        logger.debug("opencode task.env write skipped", exc_info=True)
+        with contextlib.suppress(Exception):
+            os.remove(tmp)
+
+
+def _apply_task_dir_env(env: dict, task_dir: str) -> dict:
+    task_dir = os.path.abspath(task_dir)
+    env["HERMES_TASK_DIR"] = task_dir
+    env["WT"] = os.path.join(task_dir, "wt")
+    env["SCRATCH"] = os.path.join(task_dir, "scratch")
+    env["TMPDIR"] = env["TMP"] = env["TEMP"] = os.path.join(task_dir, "tmp")
+    env.setdefault("UV_CACHE_DIR", os.path.expanduser("~/.cache/uv"))
+    env.setdefault("PIP_CACHE_DIR", os.path.expanduser("~/.cache/pip"))
+    env.setdefault("npm_config_cache", os.path.expanduser("~/.npm"))
+    env.setdefault("NUGET_PACKAGES", os.path.expanduser("~/.nuget/packages"))
+    env.setdefault(
+        "NUGET_HTTP_CACHE_PATH",
+        os.path.expanduser("~/.local/share/NuGet/http-cache"),
+    )
+    env.setdefault("DOTNET_CLI_HOME", os.path.expanduser("~/.dotnet"))
+    return env
+
+
+def _git_cmd(wt: str, *args: str, timeout: int = 20):
+    try:
+        return subprocess.run(
+            ["git", "-C", wt, *args], capture_output=True, text=True,
+            timeout=timeout, stdin=subprocess.DEVNULL,
+        )
+    except Exception:
+        return None
+
+
+def _worktree_state(wt: str) -> dict:
+    inside = _git_cmd(wt, "rev-parse", "--is-inside-work-tree")
+    if not inside or inside.returncode != 0 or inside.stdout.strip() != "true":
+        return {"git": False, "dirty": False, "unpushed": False, "verifiable": True}
+    status = _git_cmd(wt, "status", "--porcelain")
+    dirty = bool(status and status.returncode == 0 and status.stdout.strip())
+    base = None
+    upstream = _git_cmd(wt, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    if upstream and upstream.returncode == 0 and upstream.stdout.strip():
+        base = upstream.stdout.strip()
+    else:
+        for candidate in ("origin/main", "origin/master"):
+            exists = _git_cmd(wt, "rev-parse", "--verify", "--quiet", candidate)
+            if exists and exists.returncode == 0:
+                base = candidate
+                break
+    verifiable = base is not None
+    unpushed = False
+    if base:
+        count = _git_cmd(wt, "rev-list", "--count", f"{base}..HEAD")
+        try:
+            unpushed = int((count.stdout if count else "0").strip() or "0") > 0
+        except ValueError:
+            unpushed = True
+    return {"git": True, "dirty": dirty, "unpushed": unpushed,
+            "verifiable": verifiable, "base": base}
+
+
+def _remove_worktree(wt: str) -> None:
+    common = _git_cmd(wt, "rev-parse", "--git-common-dir")
+    common_dir = (common.stdout.strip() if common and common.returncode == 0 else "")
+    subprocess.run(
+        ["git", "-C", wt, "worktree", "remove", "--force", wt],
+        capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+    )
+    if os.path.isdir(wt):
+        shutil.rmtree(wt, ignore_errors=True)
+    if common_dir:
+        if not os.path.isabs(common_dir):
+            common_dir = os.path.join(wt, common_dir)
+        subprocess.run(
+            ["git", "--git-dir", common_dir, "worktree", "prune"],
+            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+        )
+    os.makedirs(wt, exist_ok=True)
+
+
+def _resume_context_matches(agent, effective_task_id: str) -> bool:
+    if not _resume_enabled():
+        return False
+    state = _load_state(agent, effective_task_id)
+    if not state.get("session_id") or state.get("resume_disabled"):
+        return False
+    if state.get("system_prompt_sha256") != _prompt_hash(_instructions_text(agent)):
+        return False
+    return state.get("card_fingerprint") == _card_fingerprint(agent, effective_task_id)
+
+
+def ensure_task_dir(agent, effective_task_id: str) -> None:
+    """Create the card home, write task.env, and apply worktree freshness rules."""
+    task_dir = _data_home(agent, effective_task_id)
+    wt = _task_wt_dir(agent, effective_task_id)
+    for path in (task_dir, _task_scratch_dir(agent, effective_task_id),
+                 _task_tmp_dir(agent, effective_task_id)):
+        os.makedirs(path, exist_ok=True)
+    _write_task_env(agent, effective_task_id)
+    if not os.path.isdir(wt):
+        os.makedirs(wt, exist_ok=True)
+        return
+    if _resume_context_matches(agent, effective_task_id):
+        return
+    state = _worktree_state(wt)
+    if not state.get("git"):
+        return
+    if state.get("dirty") or state.get("unpushed") or not state.get("verifiable"):
+        details = []
+        if state.get("dirty"):
+            details.append("uncommitted changes")
+        if state.get("unpushed"):
+            details.append("unpushed commits")
+        if not state.get("verifiable"):
+            details.append("cannot verify upstream/base")
+        agent._opencode_task_dir_notice = (
+            f"PREVIOUS WORKTREE PRESERVED at {wt}: {', '.join(details)}. "
+            "Inspect it and decide whether to continue from it or start over; "
+            "do not assume it is clean or based on current main."
+        )
+        return
+    _remove_worktree(wt)
+
+
 def _make_client(agent, effective_task_id: str, on_update: Callable[[str, dict], None]) -> OpencodeACPClient:
     cfg = _model_cfg()
     config_home = str(cfg.get("opencode_config_home") or "").strip() or None
     data_home = _data_home(agent, effective_task_id)
+    wt = _task_wt_dir(agent, effective_task_id)
+    scratch = _task_scratch_dir(agent, effective_task_id)
+    tmp = _task_tmp_dir(agent, effective_task_id)
+    for path in (wt, scratch, tmp):
+        os.makedirs(path, exist_ok=True)
     instructions = _instructions_path(agent, effective_task_id)
     env = build_opencode_env(
         config_home=config_home,
         data_home=data_home,
-        config_content=_mcp_config(instructions),
+        config_content=_mcp_config(instructions, data_home),
     )
+    _apply_task_dir_env(env, data_home)
     client = OpencodeACPClient(
-        cwd=_workspace(agent),
+        cwd=data_home,
         env=env,
         opencode_bin=(getattr(agent, "acp_command", None)
                       or str(cfg.get("opencode_bin") or "").strip() or None),
@@ -753,6 +958,13 @@ def run_opencode_acp_turn(
     """
     on_update = _event_bridge(agent, effective_task_id)
     try:
+        ensure_task_dir(agent, effective_task_id)
+    except Exception as exc:
+        logger.exception("opencode task dir setup failed")
+        return _turn_result(
+            agent, OpencodeTurnResult(error=str(exc)), messages,
+            interrupted=False, error=str(exc), usage_result={})
+    try:
         _ensure_repo_locks(agent, effective_task_id)
     except repo_locks.RepoLockTimeout as exc:
         return _turn_result(
@@ -787,11 +999,16 @@ def run_opencode_acp_turn(
     monitor = threading.Thread(target=_monitor, daemon=True, name="opencode-acp-interrupt")
     monitor.start()
     error: Optional[str] = None
-    prompt_text = user_message or ""
+    prefixes: list[str] = []
+    notice = getattr(agent, "_opencode_task_dir_notice", None)
+    if notice:
+        agent._opencode_task_dir_notice = None
+        prefixes.append(notice)
     preamble = getattr(agent, "_opencode_resume_preamble", None)
     if preamble:
         agent._opencode_resume_preamble = None
-        prompt_text = f"{preamble}\n\n{prompt_text}"
+        prefixes.append(preamble)
+    prompt_text = "\n\n".join([*prefixes, user_message or ""]) if prefixes else (user_message or "")
     try:
         client.prompt(prompt_text)
     except Exception as exc:

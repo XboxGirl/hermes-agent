@@ -36,6 +36,7 @@ except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None  # type: ignore[assignment]
 
 PROJECTS_ROOT = os.path.expanduser("~/projects")
+OPENCODE_DATA_ROOT = os.path.expanduser("~/.hermes/opencode-data")
 LOCK_DIR = os.path.expanduser("~/.hermes/kanban/locks")
 DEFAULT_WAIT_SECONDS = 600.0
 _AUTO = "auto"
@@ -126,6 +127,33 @@ def _named_repos(body: str) -> set[str]:
     return repos
 
 
+def _worktree_main_root(wt: str) -> str | None:
+    """Root of the repository that owns the linked ``wt`` worktree."""
+    try:
+        r = subprocess.run(
+            ["git", "-C", wt, "worktree", "list", "--porcelain"],
+            capture_output=True, text=True, timeout=20,
+            stdin=subprocess.DEVNULL,
+        )
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    for line in (r.stdout or "").splitlines():
+        if line.startswith("worktree "):
+            return os.path.realpath(line[len("worktree "):].strip())
+    return None
+
+
+def _under_opencode_task_dir(workspace: str | None) -> bool:
+    try:
+        root = os.path.realpath(OPENCODE_DATA_ROOT)
+        path = os.path.realpath(workspace or "")
+        return bool(path) and path != root and path.startswith(root + os.sep)
+    except OSError:
+        return False
+
+
 def repos_for_task(body: str, workspace: str | None, lock_mode: str | None = None) -> list[str]:
     lock_mode = lock_mode or mode()
     if lock_mode == _OFF or fcntl is None:
@@ -134,6 +162,18 @@ def repos_for_task(body: str, workspace: str | None, lock_mode: str | None = Non
     if workspace_root:
         # A real checkout (worktree or clone): edits stay inside it.
         return [workspace_root]
+    if lock_mode == _AUTO and workspace and _under_opencode_task_dir(workspace):
+        # New one-dir-per-card layout: a task-dir worktree is per-card and
+        # parallel-safe. Its source repo is the card's own edit target; any
+        # other repo named by the card still needs serialization.
+        wt = os.path.join(workspace, "wt")
+        wt_root = _git_root(wt) if os.path.isdir(wt) else None
+        if wt_root:
+            repos = _path_repos(body) | _named_repos(body)
+            main = _worktree_main_root(wt)
+            if main:
+                repos.discard(main)
+            return sorted(repos)
     if lock_mode == _AUTO and _WORKTREE_HINT_RE.search(body or ""):
         # The card tells the worker to create/use its own worktree: that is the
         # isolation the old lane's repo lock was compensating for.

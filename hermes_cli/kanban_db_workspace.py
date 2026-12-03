@@ -350,6 +350,21 @@ def _is_managed_scratch_path(p: Path) -> bool:
     return _managed_scratch_path_info(p)[0]
 
 
+def _is_opencode_task_dir(p: Path) -> bool:
+    """True for a Path A card home under ~/.hermes/opencode-data/<task_id>.
+
+    Those dirs are deliberately preserved on completion (session forensics,
+    scratch, and the card worktree are cleaned by the opencode-data policy, not
+    normal kanban workspace cleanup).
+    """
+    try:
+        root = Path.home() / ".hermes" / "opencode-data"
+        path = p.resolve(strict=False)
+        return path != root and path.is_relative_to(root)
+    except (OSError, ValueError):
+        return False
+
+
 def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
     """Remove a task's scratch workspace dir and kill its stale tmux session.
     Called from :func:`complete_task` after the transaction commits; best-effort
@@ -392,7 +407,9 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
             # source tree; without this, completion would rmtree the user's data.
             # See #28818. Containment runs first so an unmanaged dir that is
             # never removed does not pay for (or log) the shared-use scan.
-            if _is_managed_scratch_path(wp):
+            if _is_opencode_task_dir(wp):
+                _kb._log.debug("Preserving opencode task dir: %s", wp)
+            elif _is_managed_scratch_path(wp):
                 if not _defer_shared_workspace_cleanup(conn, task_id, path):
                     release_lsp_clients(str(wp))
                     shutil.rmtree(wp, ignore_errors=True)
@@ -773,6 +790,29 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
     return requested, branch_name
 
 
+def profile_workspaces_root(assignee: Optional[str], *, board: Optional[str] = None) -> Path:
+    """Scratch workspace root for an assignee, with a per-profile override.
+
+    ``kanban.profile_workspaces_root`` maps an assignee/profile name to a root
+    (e.g. opencode profiles -> ``~/.hermes/opencode-data``). Unmapped assignees
+    keep the existing board workspaces root.
+    """
+    name = str(assignee or "").strip()
+    if name:
+        try:
+            from hermes_cli.config import load_config
+
+            kanban_cfg = (load_config() or {}).get("kanban") or {}
+            mapping = kanban_cfg.get("profile_workspaces_root") or {}
+            if isinstance(mapping, dict):
+                raw = mapping.get(name)
+                if raw:
+                    return Path(str(raw)).expanduser()
+        except Exception:
+            pass
+    return _kb.workspaces_root(board=board)
+
+
 def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
     """Resolve (and create if needed) the workspace for a task.
 
@@ -788,7 +828,7 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
     if kind == "worktree":
         return _resolve_worktree_workspace(task, board=board)[0]
     if kind == "scratch" and not task.workspace_path:
-        p = _kb.workspaces_root(board=board) / task.id
+        p = profile_workspaces_root(task.assignee, board=board) / task.id
     elif kind == "scratch":
         # Legacy explicit-path scratch tasks get the same absolute-path guard
         # as dir: — same threat model.

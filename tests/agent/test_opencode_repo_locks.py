@@ -21,6 +21,7 @@ def _git_repo(path):
 def test_git_workspace_locks_itself(tmp_path, monkeypatch):
     repo = _git_repo(tmp_path / "repo")
     monkeypatch.setattr(locks, "PROJECTS_ROOT", str(tmp_path))
+    monkeypatch.setattr(locks, "OPENCODE_DATA_ROOT", str(tmp_path / "opencode-data"))
     assert locks.repos_for_task("", str(repo), "auto") == [str(repo.resolve())]
 
 
@@ -29,6 +30,7 @@ def test_auto_trusts_explicit_worktree_cards(tmp_path, monkeypatch):
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     monkeypatch.setattr(locks, "PROJECTS_ROOT", str(tmp_path / "projects"))
+    monkeypatch.setattr(locks, "OPENCODE_DATA_ROOT", str(tmp_path / "opencode-data"))
     body = f"edit {repo}/src/f.c; create your own worktree first"
     assert locks.repos_for_task(body, str(scratch), "auto") == []
 
@@ -38,6 +40,7 @@ def test_auto_locks_legacy_shared_checkout(tmp_path, monkeypatch):
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     monkeypatch.setattr(locks, "PROJECTS_ROOT", str(tmp_path / "projects"))
+    monkeypatch.setattr(locks, "OPENCODE_DATA_ROOT", str(tmp_path / "opencode-data"))
     body = f"edit {repo}/src/f.c in place"
     assert locks.repos_for_task(body, str(scratch), "auto") == [str(repo.resolve())]
 
@@ -47,6 +50,7 @@ def test_repo_mode_scans_even_worktree_cards(tmp_path, monkeypatch):
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     monkeypatch.setattr(locks, "PROJECTS_ROOT", str(tmp_path / "projects"))
+    monkeypatch.setattr(locks, "OPENCODE_DATA_ROOT", str(tmp_path / "opencode-data"))
     body = f"edit {repo}/src/f.c; create your own worktree first"
     assert locks.repos_for_task(body, str(scratch), "repo") == [str(repo.resolve())]
 
@@ -61,3 +65,32 @@ def test_acquire_and_release(tmp_path, monkeypatch):
     held2 = locks.acquire_repo_locks([str(repo.resolve())])
     assert len(held2) == 1
     locks.release_repo_locks(held2)
+
+
+def test_auto_treats_task_dir_worktree_as_per_card(tmp_path, monkeypatch):
+    repo = _git_repo(tmp_path / "projects" / "repo")
+    task_dir = tmp_path / "opencode-data" / "t_x"
+    (task_dir / "wt").mkdir(parents=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", str(task_dir / "wt"), "-b", "wt-test", "HEAD"],
+        check=True,
+    )
+    monkeypatch.setattr(locks, "PROJECTS_ROOT", str(tmp_path / "projects"))
+    monkeypatch.setattr(locks, "OPENCODE_DATA_ROOT", str(tmp_path / "opencode-data"))
+    body = f"edit {repo}/src/f.c and use $HERMES_TASK_DIR/wt"
+    assert locks.repos_for_task(body, str(task_dir), "auto") == []
+
+
+def test_task_dir_card_still_locks_external_repo(tmp_path, monkeypatch):
+    source = _git_repo(tmp_path / "projects" / "source")
+    external = _git_repo(tmp_path / "projects" / "external")
+    task_dir = tmp_path / "opencode-data" / "t_x"
+    (task_dir / "wt").mkdir(parents=True)
+    subprocess.run(
+        ["git", "-C", str(source), "worktree", "add", str(task_dir / "wt"), "-b", "wt-test", "HEAD"],
+        check=True,
+    )
+    monkeypatch.setattr(locks, "PROJECTS_ROOT", str(tmp_path / "projects"))
+    monkeypatch.setattr(locks, "OPENCODE_DATA_ROOT", str(tmp_path / "opencode-data"))
+    body = f"edit {external}/src/f.c too"
+    assert locks.repos_for_task(body, str(task_dir), "auto") == [str(external.resolve())]

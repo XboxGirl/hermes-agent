@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 from types import SimpleNamespace
+
+import pytest
 
 from agent import opencode_runtime as rt
 
@@ -262,3 +266,105 @@ def test_event_bridge_merges_late_raw_input():
     })
     assert calls[2][1][:3] == ("tool.completed", "terminal", None)
     assert calls[3][1][2]["command"] == "git -C /home/hermes/projects status"
+
+
+def _git(path, *args):
+    return subprocess.run(
+        ["git", "-C", str(path), *args], check=True, capture_output=True, text=True,
+    )
+
+
+def _repo_with_remote(base):
+    remote = base / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    repo = base / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "commit", "--allow-empty", "-m", "init")
+    _git(repo, "branch", "-M", "main")
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-u", "origin", "main")
+    return repo
+
+
+def test_apply_task_dir_env_sets_paths(tmp_path):
+    env = {}
+    rt._apply_task_dir_env(env, str(tmp_path / "task"))
+    task_dir = str((tmp_path / "task").resolve())
+    assert env["HERMES_TASK_DIR"] == task_dir
+    assert env["WT"] == task_dir + "/wt"
+    assert env["SCRATCH"] == task_dir + "/scratch"
+    assert env["TMPDIR"] == env["TMP"] == env["TEMP"] == task_dir + "/tmp"
+    assert env["UV_CACHE_DIR"].endswith("/.cache/uv")
+    assert env["PIP_CACHE_DIR"].endswith("/.cache/pip")
+    assert env["npm_config_cache"].endswith("/.npm")
+    assert env["NUGET_PACKAGES"].endswith("/.nuget/packages")
+    assert env["NUGET_HTTP_CACHE_PATH"].endswith("/.local/share/NuGet/http-cache")
+    assert env["DOTNET_CLI_HOME"].endswith("/.dotnet")
+
+
+def test_mcp_config_scopes_edit_permissions(tmp_path):
+    task_dir = str((tmp_path / "task").resolve())
+    cfg = json.loads(rt._mcp_config("/tmp/i.md", task_dir))
+    env = cfg["mcp"]["hermes-tools"]["environment"]
+    assert env["HERMES_TASK_DIR"] == task_dir
+    assert env["WT"] == task_dir + "/wt"
+    assert env["TMPDIR"] == task_dir + "/tmp"
+    edit = cfg["permission"]["edit"]
+    assert edit["*"] == "deny"
+    assert edit[task_dir + "/*"] == "allow"
+    for cache in rt._OPENCODE_SHARED_WRITE_CACHES:
+        assert edit[os.path.expanduser(cache) + "/*"] == "allow"
+
+
+def test_ensure_task_dir_creates_layout_and_task_env(tmp_path, monkeypatch):
+    task_dir = tmp_path / "opencode-data" / "t_x"
+    monkeypatch.setattr(rt, "_data_home", lambda agent, tid: str(task_dir))
+    monkeypatch.setattr(rt, "_resume_enabled", lambda: False)
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    agent = SimpleNamespace(session_id="s1")
+    rt.ensure_task_dir(agent, "t_x")
+    assert (task_dir / "wt").is_dir()
+    assert (task_dir / "scratch").is_dir()
+    assert (task_dir / "tmp").is_dir()
+    task_env = (task_dir / "task.env").read_text()
+    assert f"HERMES_TASK_DIR={task_dir}" in task_env
+    assert f"WT={task_dir}/wt" in task_env
+    assert f"SCRATCH={task_dir}/scratch" in task_env
+    assert f"TMPDIR={task_dir}/tmp" in task_env
+
+
+def test_ensure_task_dir_preserves_dirty_worktree(tmp_path, monkeypatch):
+    task_dir = tmp_path / "opencode-data" / "t_x"
+    wt = task_dir / "wt"
+    wt.mkdir(parents=True)
+    subprocess.run(["git", "init", str(wt)], check=True, capture_output=True)
+    _git(wt, "config", "user.email", "t@example.com")
+    _git(wt, "config", "user.name", "t")
+    _git(wt, "commit", "--allow-empty", "-m", "init")
+    (wt / "dirty.txt").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(rt, "_data_home", lambda agent, tid: str(task_dir))
+    monkeypatch.setattr(rt, "_resume_enabled", lambda: False)
+    agent = SimpleNamespace(session_id="s1")
+    rt.ensure_task_dir(agent, "t_x")
+    assert (wt / "dirty.txt").exists()
+    assert "PRESERVED" in agent._opencode_task_dir_notice
+
+
+@pytest.mark.live_system_guard_bypass
+def test_ensure_task_dir_wipes_clean_pushed_worktree(tmp_path, monkeypatch):
+    repo = _repo_with_remote(tmp_path)
+    task_dir = tmp_path / "opencode-data" / "t_x"
+    wt = task_dir / "wt"
+    wt.parent.mkdir(parents=True)
+    _git(repo, "worktree", "add", str(wt), "-b", "card", "origin/main")
+    _git(wt, "branch", "--set-upstream-to=origin/main", "card")
+    monkeypatch.setattr(rt, "_data_home", lambda agent, tid: str(task_dir))
+    monkeypatch.setattr(rt, "_resume_enabled", lambda: False)
+    agent = SimpleNamespace(session_id="s1")
+    rt.ensure_task_dir(agent, "t_x")
+    assert wt.is_dir()
+    assert not (wt / ".git").exists()
+    assert list(wt.iterdir()) == []
