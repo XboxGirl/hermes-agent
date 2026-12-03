@@ -332,31 +332,24 @@ def _mcp_config(instructions_path: Optional[str], task_dir: str = "") -> str:
         # BASH_ENV is only honored by bash; pin the shell so task.env/card.env
         # load for every non-interactive command without per-command `source`.
         cfg["shell"] = "/bin/bash"
-        edit_rules: dict[str, str] = {"*": "deny"}
 
         def _path_variants(path: str) -> tuple[str, ...]:
             # OpenCode matches some edit resources with the leading slash
             # stripped (e.g. ``home/hermes/...``); allow both spellings.
             return (path, path.lstrip("/")) if path.startswith("/") else (path,)
 
-        for prefix in _path_variants(task_dir):
-            for suffix in ("/*", "/**", "/**/*"):
-                edit_rules[prefix + suffix] = "allow"
-        for cache in _OPENCODE_SHARED_WRITE_CACHES:
-            for prefix in _path_variants(os.path.expanduser(cache)):
-                edit_rules[prefix + "/*"] = "allow"
-        # Reads are intentionally unscoped: the task dir is the worker's own
-        # home, and reads of project/docs/retail data must stay open. V1
-        # defaults `read` to allow except `*.env` (ask), and `external_directory`
-        # to ask; both would otherwise deny card.env/task-dir reads outside the
-        # ACP child's wt cwd.
+        # OpenCode V1 presents edit resources in several forms (absolute,
+        # leading-slash-stripped, cwd-relative), which makes a permission
+        # allowlist unreliable. Allow the tool through the permission layer;
+        # the tool-policy plugin enforces the task-dir/cache write boundary on
+        # the actual tool input before execution.
         read_rules = {
             "*": "allow",
             "*.env": "allow",
             "*.env.*": "allow",
         }
         cfg["permission"] = {
-            "edit": edit_rules,
+            "edit": "allow",
             "read": read_rules,
             "external_directory": {
                 prefix + suffix: "allow"

@@ -318,15 +318,7 @@ def test_mcp_config_scopes_edit_permissions(tmp_path):
     assert env["BASH_ENV"] == task_dir + "/bash_env.sh"
     assert cfg["shell"] == "/bin/bash"
     assert cfg["agent"]["build"]["steps"] == rt._OPENCODE_AGENT_STEPS
-    edit = cfg["permission"]["edit"]
-    assert edit["*"] == "deny"
-    assert edit[task_dir + "/*"] == "allow"
-    assert edit[task_dir + "/**"] == "allow"
-    assert edit[task_dir.lstrip("/") + "/**"] == "allow"
-    for cache in rt._OPENCODE_SHARED_WRITE_CACHES:
-        path = os.path.expanduser(cache)
-        assert edit[path + "/*"] == "allow"
-        assert edit[path.lstrip("/") + "/*"] == "allow"
+    assert cfg["permission"]["edit"] == "allow"
     assert cfg["permission"]["read"]["*"] == "allow"
     assert cfg["permission"]["read"]["*.env"] == "allow"
     external = cfg["permission"]["external_directory"]
