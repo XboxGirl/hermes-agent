@@ -218,15 +218,20 @@ def _system_prompt(agent) -> str:
 
 _OPENCODE_LANE_GUIDANCE = (
     "\n\n## OpenCode lane execution guidance\n"
-    "Your card home is `$HERMES_TASK_DIR`. Source `$HERMES_TASK_DIR/task.env` for "
-    "`WT`, `SCRATCH`, and `TMPDIR`. Write files only under `$HERMES_TASK_DIR` "
-    "(including `$WT`, `$SCRATCH`, and `$TMPDIR`); writes anywhere else are denied "
-    "and cost a turn. Long-running work (builds, full test batteries, "
-    "code generation, encoders, large searches) must run in the BACKGROUND, not as "
-    "one blocking foreground command. Start it detached with its log under "
-    "`$TMPDIR` or `$SCRATCH` (e.g. `nohup ... > \"$TMPDIR/<name>.log\" 2>&1 &` or "
-    "`setsid ...`), keep the turn responsive, poll the log with short commands, and "
-    "call `kanban_heartbeat(note=...)` between polls. This keeps your kanban claim "
+    "Your card home is `$HERMES_TASK_DIR`, and the runtime starts your shell in "
+    "`$WT` with `HERMES_TASK_DIR`, `WT`, `SCRATCH`, `TMPDIR`/`TMP`/`TEMP` already "
+    "exported. Do not `cd` into `$WT` and do not source `task.env` just to obtain "
+    "those variables; use relative paths from the current directory. Write files "
+    "only under `$HERMES_TASK_DIR` (including `$WT`, `$SCRATCH`, and `$TMPDIR`); "
+    "writes anywhere else are denied and cost a turn. `task.env` is available for "
+    "scripts that need a clean shell, and it auto-loads an optional "
+    "`$HERMES_TASK_DIR/card.env`. "
+    "Long-running work (builds, full test batteries, code generation, encoders, "
+    "large searches) must run in the BACKGROUND, not as one blocking foreground "
+    "command. Start it detached with its log under `$TMPDIR` or `$SCRATCH` "
+    "(e.g. `nohup ... > \"$TMPDIR/<name>.log\" 2>&1 &` or `setsid ...`), keep the "
+    "turn responsive, poll the log with short commands, and call "
+    "`kanban_heartbeat(note=...)` between polls. This keeps your kanban claim "
     "alive and lets you report progress. Do not run a single foreground command for "
     "hours; if it truly cannot be backgrounded, heartbeat before starting it and "
     "keep the foreground window short."
@@ -287,6 +292,7 @@ def _mcp_config(instructions_path: Optional[str], task_dir: str = "") -> str:
         env["WT"] = os.path.join(task_dir, "wt")
         env["SCRATCH"] = os.path.join(task_dir, "scratch")
         env["TMPDIR"] = env["TMP"] = env["TEMP"] = os.path.join(task_dir, "tmp")
+        env["BASH_ENV"] = os.path.join(task_dir, "task.env")
     # `sys.executable -m` works like the codex runtime: PYTHONPATH carries the
     # Hermes root, and the server's __main__ bootstrap resolves the managed
     # venv/mcp site-packages.
@@ -303,6 +309,9 @@ def _mcp_config(instructions_path: Optional[str], task_dir: str = "") -> str:
     if instructions_path:
         cfg["instructions"] = [instructions_path]
     if task_dir:
+        # BASH_ENV is only honored by bash; pin the shell so task.env/card.env
+        # load for every non-interactive command without per-command `source`.
+        cfg["shell"] = "/bin/bash"
         edit_rules: dict[str, str] = {"*": "deny"}
         for suffix in ("/*", "/**", "/**/*"):
             edit_rules[task_dir + suffix] = "allow"
@@ -427,6 +436,12 @@ def _write_task_env(agent, effective_task_id: str) -> None:
         f"export {key}={shlex.quote(str(value))}"
         for key, value in values.items() if value
     ) + "\n"
+    body += (
+        "# Optional card-specific env (written by the repo workflow).\n"
+        "if [ -f \"$HERMES_TASK_DIR/card.env\" ]; then\n"
+        "    . \"$HERMES_TASK_DIR/card.env\"\n"
+        "fi\n"
+    )
     path = _task_env_path(agent, effective_task_id)
     tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
@@ -447,6 +462,7 @@ def _apply_task_dir_env(env: dict, task_dir: str) -> dict:
     env["WT"] = os.path.join(task_dir, "wt")
     env["SCRATCH"] = os.path.join(task_dir, "scratch")
     env["TMPDIR"] = env["TMP"] = env["TEMP"] = os.path.join(task_dir, "tmp")
+    env["BASH_ENV"] = os.path.join(task_dir, "task.env")
     env.setdefault("UV_CACHE_DIR", os.path.expanduser("~/.cache/uv"))
     env.setdefault("PIP_CACHE_DIR", os.path.expanduser("~/.cache/pip"))
     env.setdefault("npm_config_cache", os.path.expanduser("~/.npm"))
@@ -557,6 +573,9 @@ def ensure_task_dir(agent, effective_task_id: str) -> None:
             "do not assume it is clean or based on current main."
         )
         return
+    # The ACP child's cwd is this worktree; close it before replacing the dir.
+    with contextlib.suppress(Exception):
+        _close_client(agent)
     _remove_worktree(wt)
 
 
@@ -577,7 +596,7 @@ def _make_client(agent, effective_task_id: str, on_update: Callable[[str, dict],
     )
     _apply_task_dir_env(env, data_home)
     client = OpencodeACPClient(
-        cwd=data_home,
+        cwd=wt,
         env=env,
         opencode_bin=(getattr(agent, "acp_command", None)
                       or str(cfg.get("opencode_bin") or "").strip() or None),
