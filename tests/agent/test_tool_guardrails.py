@@ -76,6 +76,12 @@ def test_gateway_platform_defaults_to_hard_stop_without_changing_interactive_def
     assert cron_cfg.hard_stop_enabled is True
 
 
+def test_worker_override_forces_hard_stop_on_cli_platform():
+    cfg = ToolCallGuardrailConfig.from_mapping({}, platform="cli", non_interactive=True)
+    assert cfg.hard_stop_enabled is True
+    assert ToolCallGuardrailConfig.from_mapping({}, platform="cli").hard_stop_enabled is False
+
+
 def test_non_interactive_hard_stop_can_be_disabled_explicitly():
     cfg = ToolCallGuardrailConfig.from_mapping(
         {"non_interactive_hard_stop_enabled": False},

@@ -134,13 +134,21 @@ class ToolCallGuardrailConfig:
     @classmethod
     def from_mapping(
         cls, data: Mapping[str, Any] | None, *, platform: str | None = None,
+        non_interactive: bool | None = None,
     ) -> "ToolCallGuardrailConfig":
-        """Build config from `tool_loop_guardrails`; nested ``warn_after`` / ``hard_stop_after`` win over flat legacy keys."""
+        """Build config from `tool_loop_guardrails`; nested ``warn_after`` / ``hard_stop_after`` win over flat legacy keys.
+
+        ``non_interactive`` lets a dispatcher-spawned kanban worker (which still
+        runs under the attended ``cli`` platform name) opt into the same hard
+        stops as cron/gateway sessions.
+        """
         if not isinstance(data, Mapping):
             data = {}
         d = cls()
         flags = {name: _as_bool(data.get(name), getattr(d, name)) for name in _BOOL_FIELDS}
-        if flags["non_interactive_hard_stop_enabled"] and _is_non_interactive_platform(platform):
+        if non_interactive is None:
+            non_interactive = _is_non_interactive_platform(platform)
+        if flags["non_interactive_hard_stop_enabled"] and non_interactive:
             flags["hard_stop_enabled"] = True
 
         def threshold(name: str, section_name: str, key: str) -> int:
