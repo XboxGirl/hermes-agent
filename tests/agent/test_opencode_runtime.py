@@ -317,6 +317,7 @@ def test_mcp_config_scopes_edit_permissions(tmp_path):
     assert env["TMPDIR"] == task_dir + "/tmp"
     assert env["BASH_ENV"] == task_dir + "/task.env"
     assert cfg["shell"] == "/bin/bash"
+    assert cfg["agent"]["build"]["steps"] == rt._OPENCODE_AGENT_STEPS
     edit = cfg["permission"]["edit"]
     assert edit["*"] == "deny"
     assert edit[task_dir + "/*"] == "allow"

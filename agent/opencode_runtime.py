@@ -51,6 +51,10 @@ _OPENCODE_SHARED_WRITE_CACHES = (
     "~/.dotnet",
     "~/.templateengine",
 )
+# OpenCode's `steps` is an agentic-iteration cap; if an agent config sets it,
+# cards can be forced to summarize before the work is done. Keep the dispatcher
+# workers effectively unbounded while still using a finite JSON number.
+_OPENCODE_AGENT_STEPS = 1_000_000
 _HERMES_TOOLS_SERVER = "hermes-tools"
 
 
@@ -306,6 +310,11 @@ def _mcp_config(instructions_path: Optional[str], task_dir: str = "") -> str:
             }
         }
     }
+    if task_dir:
+        cfg["agent"] = {
+            name: {"steps": _OPENCODE_AGENT_STEPS}
+            for name in ("build", "general")
+        }
     if instructions_path:
         cfg["instructions"] = [instructions_path]
     if task_dir:

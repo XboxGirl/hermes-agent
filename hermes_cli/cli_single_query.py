@@ -50,6 +50,31 @@ def _interrupt_agent_for_signal(agent, signum) -> None:
         pass  # never block signal handling
 
 
+def _augment_kanban_worker_query(query: str) -> str:
+    """Preload the worker context into the first prompt.
+
+    The dispatcher only sends ``work kanban task <id>``; the protocol asks the
+    worker to call ``kanban_show()`` first, but a model can skip that tool and
+    never see pre-existing comments.  Embedding ``build_worker_context`` makes
+    the comment thread (and body/parent handoffs) unavoidable.
+    """
+    tid = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if not tid or not (query or "").strip().startswith("work kanban task"):
+        return query
+    try:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli import kanban_db_connect as kbc
+
+        with kbc.connect_closing() as conn:
+            context = kb.build_worker_context(conn, tid)
+    except Exception:
+        logger.debug("kanban worker context preload failed", exc_info=True)
+        return query
+    if not context.strip():
+        return query
+    return f"{query}\n\n## Preloaded kanban context\n{context}"
+
+
 def _run_kanban_goal_loop_q(cli: "HermesCLI", first_response: str, run_turn=None, log=None) -> None:
     """Drive a kanban goal_mode worker through ``goals.run_kanban_goal_loop`` after its first turn.
 
@@ -523,6 +548,7 @@ def _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json: bool 
         exit_single_query(1)
     try:
         query, single_query_images = _collect_query_images(query, image)
+        query = _augment_kanban_worker_query(query)
         single_query_image_urls = _collect_kanban_task_images(single_query_images)
         from hermes_cli.observability.shared_metrics_startup import record_cli_one_shot_ready
         record_cli_one_shot_ready()
