@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -320,6 +322,50 @@ def test_mcp_config_scopes_edit_permissions(tmp_path):
     assert edit[task_dir + "/*"] == "allow"
     for cache in rt._OPENCODE_SHARED_WRITE_CACHES:
         assert edit[os.path.expanduser(cache) + "/*"] == "allow"
+    assert cfg["permission"]["read"]["*"] == "allow"
+    assert cfg["permission"]["read"]["*.env"] == "allow"
+    external = cfg["permission"]["external_directory"]
+    assert external[task_dir + "/*"] == "allow"
+    assert external[task_dir + "/**"] == "allow"
+
+
+def test_opencode_terminal_detection():
+    class Client:
+        updates = [
+            {"update": {"name": "read"}},
+            {"update": {"name": "hermes-tools_kanban_show"}},
+            {"update": {"name": "hermes-tools_kanban_complete"}},
+        ]
+
+    assert rt._opencode_terminal_called(Client())
+
+
+def test_relay_pending_steers_sends_to_client():
+    queued = ["operator note"]
+
+    class FakeAgent:
+        def _drain_pending_steer(self):
+            return queued.pop(0) if queued else None
+
+    class FakeClient:
+        def __init__(self):
+            self.prompts = []
+
+        def prompt(self, text):
+            self.prompts.append(text)
+            return "end_turn"
+
+    agent = FakeAgent()
+    client = FakeClient()
+    stop = threading.Event()
+    thread = threading.Thread(target=rt._relay_pending_steers, args=(agent, client, stop))
+    thread.start()
+    deadline = time.time() + 2
+    while not client.prompts and time.time() < deadline:
+        time.sleep(0.01)
+    stop.set()
+    thread.join(2)
+    assert client.prompts == ["operator note"]
 
 
 def test_make_client_starts_in_worktree(tmp_path, monkeypatch):

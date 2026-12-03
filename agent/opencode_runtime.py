@@ -317,7 +317,24 @@ def _mcp_config(instructions_path: Optional[str], task_dir: str = "") -> str:
             edit_rules[task_dir + suffix] = "allow"
         for cache in _OPENCODE_SHARED_WRITE_CACHES:
             edit_rules[os.path.expanduser(cache) + "/*"] = "allow"
-        cfg["permission"] = {"edit": edit_rules}
+        # Reads are intentionally unscoped: the task dir is the worker's own
+        # home, and reads of project/docs/retail data must stay open. V1
+        # defaults `read` to allow except `*.env` (ask), and `external_directory`
+        # to ask; both would otherwise deny card.env/task-dir reads outside the
+        # ACP child's wt cwd.
+        read_rules = {
+            "*": "allow",
+            "*.env": "allow",
+            "*.env.*": "allow",
+        }
+        cfg["permission"] = {
+            "edit": edit_rules,
+            "read": read_rules,
+            "external_directory": {
+                task_dir + "/*": "allow",
+                task_dir + "/**": "allow",
+            },
+        }
     return json.dumps(cfg)
 
 
@@ -961,6 +978,60 @@ def _turn_result(
     }
 
 
+_OPENCODE_TERMINAL_KANBAN_TOOLS = frozenset({
+    "kanban_complete",
+    "kanban_block",
+    "kanban_schedule",
+    "kanban_request_review",
+    "kanban_request_changes",
+})
+
+
+def _opencode_terminal_called(client) -> bool:
+    """True when this ACP session already invoked a terminal kanban tool."""
+    for item in getattr(client, "updates", []) or []:
+        update = item.get("update") if isinstance(item, dict) else None
+        if not isinstance(update, dict):
+            continue
+        for key in ("name", "title"):
+            name = str(update.get(key) or "").strip()
+            if not name:
+                continue
+            if any(name == tool or name.endswith("_" + tool)
+                   for tool in _OPENCODE_TERMINAL_KANBAN_TOOLS):
+                return True
+    return False
+
+
+def _relay_pending_steers(agent, client, stop_event: threading.Event) -> None:
+    """Forward queued operator steers to the live ACP session.
+
+    OpenCode serializes ``session/prompt`` requests, so a comment sent while the
+    main turn is running is admitted immediately and runs as a continuation
+    turn before the client returns.  Without this relay ``agent.steer()`` only
+    fills ``_pending_steer``, which the opencode loop never drains.
+    """
+    drain = getattr(agent, "_drain_pending_steer", None)
+    if not callable(drain):
+        return
+    while not stop_event.is_set():
+        if getattr(agent, "_interrupt_requested", False):
+            return
+        try:
+            text = drain()
+        except Exception:
+            logger.debug("opencode steer drain failed", exc_info=True)
+            return
+        if not text:
+            stop_event.wait(0.5)
+            continue
+        try:
+            client.prompt(text)
+        except Exception as exc:
+            logger.warning("opencode steer prompt failed: %s", exc)
+            return
+
+
 def run_opencode_acp_turn(
     agent,
     *,
@@ -1017,6 +1088,12 @@ def run_opencode_acp_turn(
 
     monitor = threading.Thread(target=_monitor, daemon=True, name="opencode-acp-interrupt")
     monitor.start()
+    stop_steer = threading.Event()
+    steer_relay = threading.Thread(
+        target=_relay_pending_steers, args=(agent, client, stop_steer),
+        daemon=True, name="opencode-acp-steer",
+    )
+    steer_relay.start()
     error: Optional[str] = None
     prefixes: list[str] = []
     notice = getattr(agent, "_opencode_task_dir_notice", None)
@@ -1035,6 +1112,48 @@ def run_opencode_acp_turn(
         logger.warning("opencode acp turn failed: %s", exc)
     finally:
         stop_monitor.set()
+        stop_steer.set()
+        steer_relay.join()
+
+    # OpenCode returns ``end_turn`` when the model pauses; a kanban worker that
+    # never called a terminal board tool would then exit cleanly with the card
+    # still running. Re-prompt the SAME ACP session with the standard stop
+    # nudge before projecting/returning. Two nudges are allowed; only after the
+    # second silent pause is the turn booked as unfinished for the dispatcher.
+    if (
+        error is None
+        and not getattr(agent, "_interrupt_requested", False)
+        and client.stop_reason in ("", "end_turn")
+        and not _opencode_terminal_called(client)
+        and os.environ.get("HERMES_KANBAN_TASK")
+    ):
+        try:
+            from agent.kanban_stop import build_kanban_stop_nudge, kanban_stop_nudge_enabled
+
+            nudges = int(getattr(agent, "_opencode_terminal_nudges", 0) or 0)
+            while (
+                kanban_stop_nudge_enabled()
+                and nudges < 2
+                and not _opencode_terminal_called(client)
+            ):
+                nudge = build_kanban_stop_nudge(messages=[], attempts=nudges)
+                if not nudge:
+                    break
+                nudges += 1
+                agent._opencode_terminal_nudges = nudges
+                client.prompt(nudge)
+            if (
+                kanban_stop_nudge_enabled()
+                and nudges >= 2
+                and not _opencode_terminal_called(client)
+            ):
+                error = (
+                    "opencode turn ended without a terminal kanban call after "
+                    f"{nudges} continuation nudge(s)"
+                )
+        except Exception as exc:
+            error = str(exc)
+            logger.warning("opencode terminal continuation failed: %s", exc)
 
     turn = project_turn(client)
     if error and not turn.final_text:
