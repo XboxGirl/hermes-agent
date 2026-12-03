@@ -321,13 +321,18 @@ def test_mcp_config_scopes_edit_permissions(tmp_path):
     edit = cfg["permission"]["edit"]
     assert edit["*"] == "deny"
     assert edit[task_dir + "/*"] == "allow"
+    assert edit[task_dir + "/**"] == "allow"
+    assert edit[task_dir.lstrip("/") + "/**"] == "allow"
     for cache in rt._OPENCODE_SHARED_WRITE_CACHES:
-        assert edit[os.path.expanduser(cache) + "/*"] == "allow"
+        path = os.path.expanduser(cache)
+        assert edit[path + "/*"] == "allow"
+        assert edit[path.lstrip("/") + "/*"] == "allow"
     assert cfg["permission"]["read"]["*"] == "allow"
     assert cfg["permission"]["read"]["*.env"] == "allow"
     external = cfg["permission"]["external_directory"]
     assert external[task_dir + "/*"] == "allow"
     assert external[task_dir + "/**"] == "allow"
+    assert external[task_dir.lstrip("/") + "/**"] == "allow"
 
 
 def test_opencode_terminal_detection():

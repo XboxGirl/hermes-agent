@@ -333,10 +333,18 @@ def _mcp_config(instructions_path: Optional[str], task_dir: str = "") -> str:
         # load for every non-interactive command without per-command `source`.
         cfg["shell"] = "/bin/bash"
         edit_rules: dict[str, str] = {"*": "deny"}
-        for suffix in ("/*", "/**", "/**/*"):
-            edit_rules[task_dir + suffix] = "allow"
+
+        def _path_variants(path: str) -> tuple[str, ...]:
+            # OpenCode matches some edit resources with the leading slash
+            # stripped (e.g. ``home/hermes/...``); allow both spellings.
+            return (path, path.lstrip("/")) if path.startswith("/") else (path,)
+
+        for prefix in _path_variants(task_dir):
+            for suffix in ("/*", "/**", "/**/*"):
+                edit_rules[prefix + suffix] = "allow"
         for cache in _OPENCODE_SHARED_WRITE_CACHES:
-            edit_rules[os.path.expanduser(cache) + "/*"] = "allow"
+            for prefix in _path_variants(os.path.expanduser(cache)):
+                edit_rules[prefix + "/*"] = "allow"
         # Reads are intentionally unscoped: the task dir is the worker's own
         # home, and reads of project/docs/retail data must stay open. V1
         # defaults `read` to allow except `*.env` (ask), and `external_directory`
@@ -351,8 +359,9 @@ def _mcp_config(instructions_path: Optional[str], task_dir: str = "") -> str:
             "edit": edit_rules,
             "read": read_rules,
             "external_directory": {
-                task_dir + "/*": "allow",
-                task_dir + "/**": "allow",
+                prefix + suffix: "allow"
+                for prefix in _path_variants(task_dir)
+                for suffix in ("/*", "/**")
             },
         }
     return json.dumps(cfg)
