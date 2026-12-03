@@ -170,3 +170,87 @@ def test_non_kanban_resume_skips_card_guard(monkeypatch):
     assert client.resumed == ["ses_old"]
     assert client.new_calls == 0
     assert getattr(agent, "_opencode_resume_preamble", None) is None
+
+
+def test_opencode_tool_mapping_uses_name_kind_not_title():
+    assert rt._opencode_tool_name({"name": "bash", "title": "git -C /h"}) == "terminal"
+    assert rt._opencode_tool_name({"kind": "execute", "title": "git -C /h"}) == "terminal"
+    assert rt._opencode_tool_name({"name": "read", "title": "/home/hermes/x"}) == "read_file"
+    assert rt._opencode_tool_name({"name": "edit", "title": "file.c"}) == "patch"
+
+
+def test_opencode_tool_preview_uses_full_command_and_path():
+    args = rt._opencode_tool_args("terminal", {"command": "git -C /home/hermes/projects status"}, "git -C /h")
+    assert rt._opencode_tool_preview("terminal", args, "git -C /h") == "git -C /home/hermes/projects status"
+    args = rt._opencode_tool_args("read_file", {"filePath": "/home/hermes/x.c"}, "")
+    assert rt._opencode_tool_preview("read_file", args, "") == "/home/hermes/x.c"
+    args = rt._opencode_tool_args("search_files", {"pattern": "foo", "path": "/home/hermes"}, "")
+    assert rt._opencode_tool_preview("search_files", args, "") == "foo"
+
+
+def test_event_bridge_emits_full_command_as_terminal():
+    calls = []
+
+    class _FakeAgent:
+        def _touch_activity(self, *a, **k):
+            pass
+
+        def tool_progress_callback(self, *a, **k):
+            calls.append(("progress", a, k))
+
+        def tool_start_callback(self, *a, **k):
+            calls.append(("start", a, k))
+
+        def tool_complete_callback(self, *a, **k):
+            calls.append(("complete", a, k))
+
+    bridge = rt._event_bridge(_FakeAgent())
+    update = {
+        "toolCallId": "c1", "name": "bash", "kind": "execute",
+        "title": "git -C /h",
+        "rawInput": {"command": "git -C /home/hermes/projects/darkreign/DRDecomp status --short"},
+    }
+    bridge("tool_call", {**update, "status": "pending"})
+    bridge("tool_call_update", {**update, "status": "completed", "rawOutput": {"output": "ok"}})
+
+    started = calls[0][1]
+    assert started[:4] == (
+        "tool.started", "terminal",
+        "git -C /home/hermes/projects/darkreign/DRDecomp status --short",
+        {"command": "git -C /home/hermes/projects/darkreign/DRDecomp status --short"},
+    )
+    completed = calls[2]
+    assert completed[0] == "progress"
+    assert completed[1][:3] == ("tool.completed", "terminal", None)
+    assert completed[2]["result"] == {"output": "ok"}
+
+
+def test_event_bridge_merges_late_raw_input():
+    calls = []
+
+    class _FakeAgent:
+        def _touch_activity(self, *a, **k):
+            pass
+
+        def tool_progress_callback(self, *a, **k):
+            calls.append(("progress", a, k))
+
+        def tool_start_callback(self, *a, **k):
+            calls.append(("start", a, k))
+
+        def tool_complete_callback(self, *a, **k):
+            calls.append(("complete", a, k))
+
+    bridge = rt._event_bridge(_FakeAgent())
+    bridge("tool_call", {
+        "toolCallId": "c2", "name": "bash", "kind": "execute",
+        "title": "bash", "status": "pending",
+    })
+    bridge("tool_call_update", {
+        "toolCallId": "c2", "name": "bash", "kind": "execute",
+        "status": "completed",
+        "rawInput": {"command": "git -C /home/hermes/projects status"},
+        "rawOutput": {},
+    })
+    assert calls[2][1][:3] == ("tool.completed", "terminal", None)
+    assert calls[3][1][2]["command"] == "git -C /home/hermes/projects status"

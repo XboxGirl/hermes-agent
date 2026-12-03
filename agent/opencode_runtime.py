@@ -392,9 +392,123 @@ def _close_client(agent) -> None:
     agent._opencode_client = None
 
 
-def _event_bridge(agent) -> Callable[[str, dict], None]:
+_OPENCODE_TOOL_NAMES = {
+    "bash": "terminal", "shell": "terminal", "terminal": "terminal",
+    "exec": "terminal", "execute": "terminal", "run": "terminal",
+    "read": "read_file", "read_file": "read_file",
+    "write": "write_file", "write_file": "write_file", "create": "write_file",
+    "edit": "patch", "patch": "patch", "apply_patch": "patch", "modify": "patch",
+    "glob": "search_files", "grep": "search_files", "search": "search_files",
+    "list": "search_files",
+    "webfetch": "web_extract", "fetch": "web_extract",
+    "websearch": "web_search",
+}
+_OPENCODE_TOOL_KINDS = {
+    "execute": "terminal", "bash": "terminal", "shell": "terminal",
+    "read": "read_file", "write": "write_file", "edit": "patch",
+    "search": "search_files", "fetch": "web_extract",
+}
+_OPENCODE_DB_TOOL_NAMES = {
+    "terminal": {"bash", "shell", "terminal", "exec", "run"},
+    "read_file": {"read"},
+    "write_file": {"write", "create"},
+    "patch": {"edit", "patch", "apply_patch", "modify"},
+    "search_files": {"grep", "glob", "search", "list"},
+    "web_extract": {"webfetch", "fetch"},
+    "web_search": {"websearch"},
+}
+
+
+def _opencode_tool_name(update: dict) -> str:
+    raw = str(update.get("name") or "").strip().lower()
+    kind = str(update.get("kind") or "").strip().lower()
+    return _OPENCODE_TOOL_NAMES.get(raw) or _OPENCODE_TOOL_KINDS.get(kind) or raw or kind or "tool"
+
+
+def _opencode_tool_args(tool: str, raw_in: dict, title: str) -> dict:
+    args = dict(raw_in or {})
+    if tool == "terminal":
+        command = raw_in.get("command") or raw_in.get("cmd")
+        if command:
+            args["command"] = command
+    elif tool in ("read_file", "write_file", "patch"):
+        file_path = raw_in.get("filePath") or raw_in.get("path")
+        if file_path:
+            args["path"] = file_path
+    elif tool == "search_files":
+        pattern = raw_in.get("pattern") or raw_in.get("query")
+        if pattern:
+            args["pattern"] = pattern
+        args.setdefault("target", "files" if raw_in.get("paths") is not None else "content")
+    return args
+
+
+def _opencode_tool_preview(tool: str, args: dict, title: str) -> str:
+    if tool == "terminal":
+        return str(args.get("command") or title or "")
+    if tool in ("read_file", "write_file", "patch"):
+        return str(args.get("path") or title or "")
+    if tool == "search_files":
+        return str(args.get("pattern") or title or "")
+    return str(title or tool)
+
+
+def _opencode_part_args(agent, effective_task_id: str, tcid: str, raw_name: str, tool: str = "") -> dict:
+    """Recover a tool's full input from opencode's own session DB.
+
+    ACP ``tool_call`` updates occasionally arrive without ``rawInput`` (the
+    completion update is display-only). The DB is authoritative and already
+    has the full command/path, so use it only as a completion-time fallback.
+    """
+    db_path = os.path.join(_data_home(agent, effective_task_id), "opencode.db")
+    if not os.path.exists(db_path):
+        return {}
+    known_names = _OPENCODE_DB_TOOL_NAMES.get(tool)
+    if not known_names:
+        # Unknown ACP tool name: the most recent completed part with a non-empty
+        # input is still the call that just finished (opencode is sequential).
+        known_names = {raw_name} if raw_name else None
+    # The ACP completion frame can beat opencode's own DB write by a few ms;
+    # retry briefly so the displayed command is the full one.
+    for attempt in range(3):
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+            try:
+                # No session filter: the ACP session id and the DB session id can
+                # diverge after a resume, and callID is unique across the DB.
+                rows = conn.execute(
+                    "SELECT data FROM part WHERE data LIKE ? "
+                    "ORDER BY time_created DESC LIMIT 200",
+                    ('%"type":"tool"%',),
+                ).fetchall()
+            finally:
+                conn.close()
+        except Exception:
+            rows = []
+        fallback: dict = {}
+        for (data,) in rows:
+            try:
+                part = json.loads(data)
+            except Exception:
+                continue
+            if part.get("type") != "tool":
+                continue
+            state = part.get("state") or {}
+            payload = state.get("input") if isinstance(state.get("input"), dict) else {}
+            if str(part.get("callID") or "") == tcid:
+                return payload
+            if (not fallback and payload and state.get("status") == "completed"
+                    and (known_names is None or str(part.get("tool") or "") in known_names)):
+                fallback = payload
+        if fallback or attempt == 2:
+            return fallback
+        time.sleep(0.1)
+    return {}
+
+
+def _event_bridge(agent, effective_task_id: str = "") -> Callable[[str, dict], None]:
     """Forward opencode ACP updates to Hermes' live progress/stream callbacks."""
-    started: dict[str, tuple[str, dict, float]] = {}
+    started: dict[str, dict[str, Any]] = {}
     did_warn = {"value": False}
 
     def _call(attr: str, *args: Any, **kwargs: Any) -> None:
@@ -423,24 +537,56 @@ def _event_bridge(agent) -> Callable[[str, dict], None]:
         if kind not in ("tool_call", "tool_call_update"):
             return
         tcid = str(update.get("toolCallId") or "")
-        name = str(update.get("name") or update.get("title") or update.get("kind") or "tool")
+        title = str(update.get("title") or "")
+        raw_name = str(update.get("name") or "").strip().lower()
+        tool = _opencode_tool_name(update)
         status = str(update.get("status") or "")
         raw_in = update.get("rawInput") if isinstance(update.get("rawInput"), dict) else {}
+        args = _opencode_tool_args(tool, raw_in, title)
+        preview = _opencode_tool_preview(tool, args, title) or raw_name or tool
         if not tcid:
             return
-        if tcid not in started:
-            started[tcid] = (name, raw_in, time.monotonic())
-            _call("tool_progress_callback", "tool.started", name, update.get("title"), raw_in)
-            _call("tool_start_callback", f"opencode_{tcid}", name, raw_in)
+        entry = started.get(tcid)
+        if entry is None:
+            entry = {"tool": tool, "raw_name": raw_name, "args": dict(args), "start": time.monotonic()}
+            started[tcid] = entry
+            _call("tool_progress_callback", "tool.started", tool, preview, args)
+            _call("tool_start_callback", f"opencode_{tcid}", tool, args)
+        else:
+            # rawInput often lands on a later tool_call_update. Fill the missing
+            # fields so the completion line can show the full command/path.
+            for key, value in args.items():
+                if value and not entry["args"].get(key):
+                    entry["args"][key] = value
+            if entry["tool"] in ("tool", "other") and tool not in ("tool", "other"):
+                entry["tool"] = tool
         if status in ("completed", "failed", "error", "cancelled"):
-            prior = started.pop(tcid, None)
+            entry = started.pop(tcid, None)
+            name = entry["tool"] if entry else tool
+            call_args = dict(entry["args"]) if entry else dict(args)
+            if not any(call_args.get(k) for k in ("command", "path", "pattern")):
+                db_args = _opencode_tool_args(
+                    name,
+                    _opencode_part_args(
+                        agent, effective_task_id, tcid,
+                        (entry.get("raw_name") if entry else raw_name) or raw_name,
+                        name,
+                    ),
+                    title,
+                )
+                for key, value in db_args.items():
+                    if value and not call_args.get(key):
+                        call_args[key] = value
+            if name == "terminal" and not call_args.get("command"):
+                # Last-resort label: a blank command line is worse than the tool
+                # name when ACP omitted both rawInput and a usable title.
+                call_args["command"] = title or raw_name or "terminal"
             result = update.get("rawOutput")
             is_error = status in ("failed", "error", "cancelled")
-            duration = (time.monotonic() - prior[2]) if prior else None
+            duration = (time.monotonic() - entry["start"]) if entry else None
             _call("tool_progress_callback", "tool.completed", name, None, None,
                   duration=duration, is_error=is_error, result=result)
-            _call("tool_complete_callback", f"opencode_{tcid}", name,
-                  prior[1] if prior else raw_in, result)
+            _call("tool_complete_callback", f"opencode_{tcid}", name, call_args, result)
 
     return on_update
 
@@ -576,7 +722,7 @@ def run_opencode_acp_turn(
     Returns the same result shape as the chat_completions loop.  The user
     message is already in ``messages``; never append it again.
     """
-    on_update = _event_bridge(agent)
+    on_update = _event_bridge(agent, effective_task_id)
     try:
         _ensure_repo_locks(agent, effective_task_id)
     except repo_locks.RepoLockTimeout as exc:
