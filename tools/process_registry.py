@@ -117,17 +117,22 @@ _SYSTEMD_SCOPE_PROBE_TTL_SECONDS = 60.0
 _SYSTEMD_RUN_NO_EXPAND = True
 _MIN_WORKER_MEMORY_MAX_BYTES = 64 * 1024 * 1024
 _DEFAULT_WORKER_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
-_WORKER_MEMORY_MAX_CAP_BYTES = 4 * 1024 * 1024 * 1024
+_DEFAULT_WORKER_MEMORY_TARGET_BYTES = 8 * 1024 * 1024 * 1024
+_WORKER_MEMORY_MAX_CAP_BYTES = 16 * 1024 * 1024 * 1024
 
 
 def _worker_memory_max_bytes() -> int:
     """Finite per-worker cgroup limit that can never widen host risk.
-    ``TERMINAL_LOCAL_MEMORY_MAX_MB`` is honored only when it *tightens* the safe
-    bound (min of the gateway's cgroup-v2 ``memory.max`` and half of physical RAM,
-    capped at 4 GiB), so an oversized override cannot exceed the enclosing slice.
 
-    The proposed local-memory-guard environment override is honored when it tightens the safe bound, so this
-    isolation composes with PR #57121 instead of inventing a second knob.
+    The default target is 8 GiB (or half of physical RAM if smaller); the hard
+    cap is 16 GiB, still bounded by the enclosing cgroup and half of physical
+    RAM. ``TERMINAL_LOCAL_MEMORY_MAX_MB`` may raise the default up to that safe
+    bound or tighten it, so operators can give a large build/test battery more
+    room without allowing unbounded host consumption.
+
+    The proposed local-memory-guard environment override is honored when it
+    tightens the safe bound, so this isolation composes with PR #57121 instead
+    of inventing a second knob.
     """
     override_bound: Optional[int] = None
     override = os.getenv("TERMINAL_LOCAL_MEMORY_MAX_MB", "").strip()
@@ -171,7 +176,9 @@ def _worker_memory_max_bytes() -> int:
     except (OSError, ValueError, TypeError):
         pass
     safe_bound = min(candidates) if candidates else _DEFAULT_WORKER_MEMORY_MAX_BYTES
-    return min(override_bound, safe_bound) if override_bound else safe_bound
+    if override_bound:
+        return min(override_bound, safe_bound)
+    return min(_DEFAULT_WORKER_MEMORY_TARGET_BYTES, safe_bound)
 
 
 def _systemd_scope_argv(binary: str, unit_name: str, *argv: str) -> List[str]:

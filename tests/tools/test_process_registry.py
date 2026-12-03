@@ -2544,6 +2544,34 @@ class TestSystemdCgroupIsolation:
 
         assert f"MemoryMax={123 * 1024 * 1024}" in argv
 
+    def test_worker_memory_default_targets_8g_on_large_host(self, monkeypatch):
+        import tools.process_registry as pr
+
+        monkeypatch.delenv("TERMINAL_LOCAL_MEMORY_MAX_MB", raising=False)
+        monkeypatch.setattr(
+            pr.Path, "read_text",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("no cgroup")),
+        )
+        monkeypatch.setattr(
+            pr.os, "sysconf",
+            lambda name: 4096 if name == "SC_PAGE_SIZE" else (64 * 1024 ** 3) // 4096,
+        )
+        assert pr._worker_memory_max_bytes() == 8 * 1024 ** 3
+
+    def test_worker_memory_override_can_raise_to_16g_cap(self, monkeypatch):
+        import tools.process_registry as pr
+
+        monkeypatch.setenv("TERMINAL_LOCAL_MEMORY_MAX_MB", "12288")
+        monkeypatch.setattr(
+            pr.Path, "read_text",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("no cgroup")),
+        )
+        monkeypatch.setattr(
+            pr.os, "sysconf",
+            lambda name: 4096 if name == "SC_PAGE_SIZE" else (64 * 1024 ** 3) // 4096,
+        )
+        assert pr._worker_memory_max_bytes() == 12 * 1024 ** 3
+
     def test_worker_memory_limit_caps_oversized_local_guard_override(
         self, monkeypatch
     ):
