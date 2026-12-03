@@ -201,8 +201,26 @@ def _system_prompt(agent) -> str:
     return prompt
 
 
+_OPENCODE_LANE_GUIDANCE = (
+    "\n\n## OpenCode lane execution guidance\n"
+    "Long-running work (builds, full test batteries, code generation, encoders, "
+    "large searches) must run in the BACKGROUND, not as one blocking foreground "
+    "command. Start it detached (`nohup ... > /tmp/opencode/<name>.log 2>&1 &` "
+    "or `setsid ...`), keep the turn responsive, poll the log with short "
+    "commands, and call `kanban_heartbeat(note=...)` between polls. This keeps "
+    "your kanban claim alive and lets you report progress. Do not run a single "
+    "foreground command for hours; if it truly cannot be backgrounded, "
+    "heartbeat before starting it and keep the foreground window short."
+)
+
+
+def _instructions_text(agent) -> str:
+    base = _system_prompt(agent)
+    return (base + _OPENCODE_LANE_GUIDANCE).strip() if base else _OPENCODE_LANE_GUIDANCE.strip()
+
+
 def _instructions_path(agent, effective_task_id: str) -> Optional[str]:
-    prompt = _system_prompt(agent)
+    prompt = _instructions_text(agent)
     if not prompt.strip():
         return None
     key = re.sub(r"[^A-Za-z0-9_.-]", "_", _task_id(agent, effective_task_id))
@@ -428,7 +446,7 @@ def _event_bridge(agent) -> Callable[[str, dict], None]:
 
 
 def _ensure_client(agent, effective_task_id: str, on_update: Callable[[str, dict], None]) -> OpencodeACPClient:
-    prompt = _system_prompt(agent)
+    prompt = _instructions_text(agent)
     client = getattr(agent, "_opencode_client", None)
     stored_prompt = getattr(agent, "_opencode_system_prompt", None)
     stored_sid = str(getattr(agent, "_opencode_session_id", "") or "")
@@ -624,7 +642,7 @@ def run_opencode_acp_turn(
     _save_state(
         agent, effective_task_id,
         session_id=getattr(agent, "_opencode_session_id", "") or turn.session_id,
-        prompt=_system_prompt(agent), stop_reason=turn.stop_reason, error=error,
+        prompt=_instructions_text(agent), stop_reason=turn.stop_reason, error=error,
         card_fingerprint=getattr(agent, "_opencode_card_fingerprint", ""),
         resume_disabled=getattr(agent, "_opencode_state_resume_disabled", None),
     )
