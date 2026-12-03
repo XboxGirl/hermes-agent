@@ -182,20 +182,26 @@ def _block_card(task_id: str, reason: str) -> None:
         )
 
 
-def _ensure_repo_locks(agent, effective_task_id: str) -> None:
+def _ensure_repo_locks(agent, effective_task_id: str) -> Optional[str]:
+    """Acquire write-target repo locks.
+
+    Returns ``None`` on success, or the deferred-block reason when the wait
+    timed out. A timeout is a clean card defer, not a failed run: the caller
+    must return a completed turn after the card has been blocked.
+    """
     if getattr(agent, "_opencode_repo_locks", None) is not None:
-        return
+        return None
     # Interactive opencode sessions have no card and may live for days in the
     # gateway; repo locks are only for dispatcher-owned kanban workers.
     if not os.environ.get("HERMES_KANBAN_TASK"):
         agent._opencode_repo_locks = []
-        return
+        return None
     lock_mode = repo_locks.mode()
     body = _task_body(agent, effective_task_id) if lock_mode in (repo_locks._REPO, repo_locks._AUTO) else ""
     repos = repo_locks.repos_for_task(body, _data_home(agent, effective_task_id), lock_mode)
     if not repos:
         agent._opencode_repo_locks = []
-        return
+        return None
 
     def _wait() -> None:
         fn = getattr(agent, "_touch_activity", None)
@@ -206,11 +212,16 @@ def _ensure_repo_locks(agent, effective_task_id: str) -> None:
     try:
         held = repo_locks.acquire_repo_locks(repos, on_wait=_wait)
     except repo_locks.RepoLockTimeout as exc:
-        _block_card(effective_task_id, f"deferred: {exc}. Another worker is editing "
-                                      f"{', '.join(os.path.basename(r) for r in exc.blocked)}; "
-                                      "unblock to retry once it finishes.")
-        raise
+        reason = (
+            f"deferred: {exc}. Another worker is editing "
+            f"{', '.join(os.path.basename(r) for r in exc.blocked)}; "
+            "unblock to retry once it finishes."
+        )
+        _block_card(effective_task_id, reason)
+        agent._opencode_repo_locks = []
+        return reason
     agent._opencode_repo_locks = held
+    return None
 
 
 def _system_prompt(agent) -> str:
@@ -1101,12 +1112,17 @@ def run_opencode_acp_turn(
         return _turn_result(
             agent, OpencodeTurnResult(error=str(exc)), messages,
             interrupted=False, error=str(exc), usage_result={})
-    try:
-        _ensure_repo_locks(agent, effective_task_id)
-    except repo_locks.RepoLockTimeout as exc:
+    deferred_reason = _ensure_repo_locks(agent, effective_task_id)
+    if deferred_reason:
+        logger.warning("opencode turn deferred by repo lock: %s", deferred_reason)
         return _turn_result(
-            agent, OpencodeTurnResult(error=str(exc)), messages,
-            interrupted=False, error=str(exc), usage_result={})
+            agent,
+            OpencodeTurnResult(final_text=deferred_reason, stop_reason="end_turn"),
+            messages,
+            interrupted=False,
+            error=None,
+            usage_result={},
+        )
     try:
         client = _ensure_client(agent, effective_task_id, on_update)
     except Exception as exc:

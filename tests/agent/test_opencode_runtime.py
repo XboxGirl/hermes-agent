@@ -411,6 +411,37 @@ def test_ensure_task_dir_creates_layout_and_task_env(tmp_path, monkeypatch):
     assert 'task.env' in bash_env
 
 
+def test_repo_lock_timeout_returns_deferred(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_x")
+    monkeypatch.setattr(rt, "_task_body", lambda *a, **k: "edit /tmp/repo/src")
+    monkeypatch.setattr(rt.repo_locks, "mode", lambda: "auto")
+    monkeypatch.setattr(rt.repo_locks, "repos_for_task", lambda *a, **k: ["/tmp/repo"])
+    def _timeout(*a, **k):
+        raise rt.repo_locks.RepoLockTimeout(["/tmp/repo"])
+    monkeypatch.setattr(rt.repo_locks, "acquire_repo_locks", _timeout)
+    blocked = []
+    monkeypatch.setattr(rt, "_block_card", lambda tid, reason: blocked.append((tid, reason)))
+    agent = SimpleNamespace(_opencode_repo_locks=None)
+    reason = rt._ensure_repo_locks(agent, "t_x")
+    assert "deferred:" in reason
+    assert blocked and blocked[0][0] == "t_x"
+
+
+def test_run_turn_repo_lock_defer_is_completed(monkeypatch):
+    monkeypatch.setattr(rt, "ensure_task_dir", lambda *a, **k: None)
+    monkeypatch.setattr(rt, "_ensure_repo_locks", lambda *a, **k: "deferred: repo lock busy")
+    result = rt.run_opencode_acp_turn(
+        SimpleNamespace(),
+        user_message="work",
+        original_user_message="work",
+        messages=[],
+        effective_task_id="t_x",
+    )
+    assert result["completed"] is True
+    assert result["error"] is None
+    assert "deferred" in result["final_response"]
+
+
 def test_bash_env_enters_current_worktree(tmp_path, monkeypatch):
     task_dir = tmp_path / "opencode-data" / "t_x"
     monkeypatch.setattr(rt, "_data_home", lambda agent, tid: str(task_dir))
