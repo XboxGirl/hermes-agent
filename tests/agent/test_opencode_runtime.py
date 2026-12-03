@@ -188,6 +188,11 @@ def test_opencode_tool_preview_uses_full_command_and_path():
     assert rt._opencode_tool_preview("search_files", args, "") == "foo"
 
 
+def test_opencode_terminal_args_include_raw_display_command():
+    args = rt._opencode_tool_args("terminal", {"command": "sleep 3 && git status"}, "")
+    assert args["_display_command"] == "sleep 3 && git status"
+
+
 def test_event_bridge_emits_full_command_as_terminal():
     calls = []
 
@@ -217,7 +222,10 @@ def test_event_bridge_emits_full_command_as_terminal():
     assert started[:4] == (
         "tool.started", "terminal",
         "git -C /home/hermes/projects/darkreign/DRDecomp status --short",
-        {"command": "git -C /home/hermes/projects/darkreign/DRDecomp status --short"},
+        {
+            "command": "git -C /home/hermes/projects/darkreign/DRDecomp status --short",
+            "_display_command": "git -C /home/hermes/projects/darkreign/DRDecomp status --short",
+        },
     )
     completed = calls[2]
     assert completed[0] == "progress"

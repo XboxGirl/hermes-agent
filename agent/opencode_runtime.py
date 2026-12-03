@@ -431,6 +431,9 @@ def _opencode_tool_args(tool: str, raw_in: dict, title: str) -> dict:
         command = raw_in.get("command") or raw_in.get("cmd")
         if command:
             args["command"] = command
+            # Hermes' terminal display normally summarises compound commands
+            # (`sleep 3 + 1 command`); the worker log wants the real command.
+            args["_display_command"] = command
     elif tool in ("read_file", "write_file", "patch"):
         file_path = raw_in.get("filePath") or raw_in.get("path")
         if file_path:
@@ -451,6 +454,16 @@ def _opencode_tool_preview(tool: str, args: dict, title: str) -> str:
     if tool == "search_files":
         return str(args.get("pattern") or title or "")
     return str(title or tool)
+
+
+def _has_tool_input(tool: str, args: dict) -> bool:
+    if tool == "terminal":
+        return bool(args.get("command"))
+    if tool in ("read_file", "write_file", "patch"):
+        return bool(args.get("path"))
+    if tool == "search_files":
+        return bool(args.get("pattern"))
+    return True
 
 
 def _opencode_part_args(agent, effective_task_id: str, tcid: str, raw_name: str, tool: str = "") -> dict:
@@ -509,6 +522,7 @@ def _opencode_part_args(agent, effective_task_id: str, tcid: str, raw_name: str,
 def _event_bridge(agent, effective_task_id: str = "") -> Callable[[str, dict], None]:
     """Forward opencode ACP updates to Hermes' live progress/stream callbacks."""
     started: dict[str, dict[str, Any]] = {}
+    completed: set[str] = set()
     did_warn = {"value": False}
 
     def _call(attr: str, *args: Any, **kwargs: Any) -> None:
@@ -544,14 +558,19 @@ def _event_bridge(agent, effective_task_id: str = "") -> Callable[[str, dict], N
         raw_in = update.get("rawInput") if isinstance(update.get("rawInput"), dict) else {}
         args = _opencode_tool_args(tool, raw_in, title)
         preview = _opencode_tool_preview(tool, args, title) or raw_name or tool
-        if not tcid:
+        if not tcid or tcid in completed:
             return
         entry = started.get(tcid)
         if entry is None:
-            entry = {"tool": tool, "raw_name": raw_name, "args": dict(args), "start": time.monotonic()}
+            announce = _has_tool_input(tool, args)
+            entry = {
+                "tool": tool, "raw_name": raw_name, "args": dict(args),
+                "start": time.monotonic(), "announced": announce,
+            }
             started[tcid] = entry
-            _call("tool_progress_callback", "tool.started", tool, preview, args)
-            _call("tool_start_callback", f"opencode_{tcid}", tool, args)
+            if announce:
+                _call("tool_progress_callback", "tool.started", tool, preview, args)
+                _call("tool_start_callback", f"opencode_{tcid}", tool, args)
         else:
             # rawInput often lands on a later tool_call_update. Fill the missing
             # fields so the completion line can show the full command/path.
@@ -560,6 +579,11 @@ def _event_bridge(agent, effective_task_id: str = "") -> Callable[[str, dict], N
                     entry["args"][key] = value
             if entry["tool"] in ("tool", "other") and tool not in ("tool", "other"):
                 entry["tool"] = tool
+            if not entry["announced"] and _has_tool_input(entry["tool"], entry["args"]):
+                entry["announced"] = True
+                preview_now = _opencode_tool_preview(entry["tool"], entry["args"], title) or raw_name or entry["tool"]
+                _call("tool_progress_callback", "tool.started", entry["tool"], preview_now, entry["args"])
+                _call("tool_start_callback", f"opencode_{tcid}", entry["tool"], entry["args"])
         if status in ("completed", "failed", "error", "cancelled"):
             entry = started.pop(tcid, None)
             name = entry["tool"] if entry else tool
@@ -581,6 +605,11 @@ def _event_bridge(agent, effective_task_id: str = "") -> Callable[[str, dict], N
                 # Last-resort label: a blank command line is worse than the tool
                 # name when ACP omitted both rawInput and a usable title.
                 call_args["command"] = title or raw_name or "terminal"
+            if entry is None or not entry.get("announced"):
+                preview_now = _opencode_tool_preview(name, call_args, title) or raw_name or name
+                _call("tool_progress_callback", "tool.started", name, preview_now, call_args)
+                _call("tool_start_callback", f"opencode_{tcid}", name, call_args)
+            completed.add(tcid)
             result = update.get("rawOutput")
             is_error = status in ("failed", "error", "cancelled")
             duration = (time.monotonic() - entry["start"]) if entry else None
