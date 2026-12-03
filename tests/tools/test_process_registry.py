@@ -2544,7 +2544,7 @@ class TestSystemdCgroupIsolation:
 
         assert f"MemoryMax={123 * 1024 * 1024}" in argv
 
-    def test_worker_memory_default_targets_8g_on_large_host(self, monkeypatch):
+    def test_worker_memory_default_targets_16g_on_large_host(self, monkeypatch):
         import tools.process_registry as pr
 
         monkeypatch.delenv("TERMINAL_LOCAL_MEMORY_MAX_MB", raising=False)
@@ -2556,7 +2556,7 @@ class TestSystemdCgroupIsolation:
             pr.os, "sysconf",
             lambda name: 4096 if name == "SC_PAGE_SIZE" else (64 * 1024 ** 3) // 4096,
         )
-        assert pr._worker_memory_max_bytes() == 8 * 1024 ** 3
+        assert pr._worker_memory_max_bytes() == 16 * 1024 ** 3
 
     def test_worker_memory_override_can_raise_to_16g_cap(self, monkeypatch):
         import tools.process_registry as pr

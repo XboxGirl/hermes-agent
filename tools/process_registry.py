@@ -117,14 +117,14 @@ _SYSTEMD_SCOPE_PROBE_TTL_SECONDS = 60.0
 _SYSTEMD_RUN_NO_EXPAND = True
 _MIN_WORKER_MEMORY_MAX_BYTES = 64 * 1024 * 1024
 _DEFAULT_WORKER_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
-_DEFAULT_WORKER_MEMORY_TARGET_BYTES = 8 * 1024 * 1024 * 1024
+_DEFAULT_WORKER_MEMORY_TARGET_BYTES = 16 * 1024 * 1024 * 1024
 _WORKER_MEMORY_MAX_CAP_BYTES = 16 * 1024 * 1024 * 1024
 
 
 def _worker_memory_max_bytes() -> int:
     """Finite per-worker cgroup limit that can never widen host risk.
 
-    The default target is 8 GiB (or half of physical RAM if smaller); the hard
+    The default target is 16 GiB (or half of physical RAM if smaller); the hard
     cap is 16 GiB, still bounded by the enclosing cgroup and half of physical
     RAM. ``TERMINAL_LOCAL_MEMORY_MAX_MB`` may raise the default up to that safe
     bound or tighten it, so operators can give a large build/test battery more
