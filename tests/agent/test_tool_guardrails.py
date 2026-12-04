@@ -557,3 +557,33 @@ def test_same_tool_failure_hint_never_mentions_kanban_block_for_other_agents():
         d = controller.after_call("terminal", {"command": f"bad-{i}"}, '{"exit_code": 1}', failed=True)
         messages.append(d.message)
     assert all("kanban_block" not in message for message in messages)
+
+
+def _repeated_grep(count: int) -> str:
+    return "; ".join(["grep -n '0x8876021c' src/Video.c | wc -l"] * count)
+
+
+def test_growing_repeated_terminal_batch_collapses_to_one_signature_and_halts():
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, no_progress_block_after=5)
+    )
+    for count in range(2, 7):
+        result = json.dumps({"output": "\n".join(["3"] * count), "exit_code": 0})
+        controller.observe_call("terminal", {"command": _repeated_grep(count)}, result, failed=False)
+        if count < 6:
+            assert controller.halt_decision is None, f"halted early at {count} repeated segments"
+    assert controller.halt_decision is not None
+    assert controller.halt_decision.code == "identical_call_streak_halt"
+
+
+def test_repeated_terminal_batch_warns_then_blocks_before_execution():
+    controller = ToolCallGuardrailController(ToolCallGuardrailConfig(hard_stop_enabled=True))
+    warned = controller.before_call("terminal", {"command": _repeated_grep(3)})
+    assert warned.action == "warn"
+    assert warned.code == "terminal_repeated_segment_warning"
+    assert not warned.should_halt
+
+    blocked = controller.before_call("terminal", {"command": _repeated_grep(8)})
+    assert blocked.action == "block"
+    assert blocked.code == "terminal_repeated_segment_block"
+    assert blocked.should_halt

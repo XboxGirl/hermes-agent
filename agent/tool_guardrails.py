@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections import deque
+from collections import Counter, deque
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Mapping
 
@@ -238,6 +238,87 @@ _TERMINAL_LOOP_CONDITIONAL_RE = re.compile(
     re.IGNORECASE,
 )
 _TERMINAL_LOOP_LINE_RE = re.compile(rf"^(?:{_TERMINAL_LOOP_MARKER})$", re.IGNORECASE)
+_TERMINAL_REPEAT_WARN_AT = 3
+_TERMINAL_REPEAT_BLOCK_AT = 8
+
+
+def _split_terminal_segments(command: str) -> list[str]:
+    """Split on top-level ``;``/``&&``/``||`` while preserving quoted text."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ";":
+            segment = "".join(buf).strip()
+            if segment:
+                segments.append(segment)
+            buf = []
+            i += 1
+            continue
+        if ch in {"&", "|"} and i + 1 < len(command) and command[i + 1] == ch:
+            segment = "".join(buf).strip()
+            if segment:
+                segments.append(segment)
+            buf = []
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    segment = "".join(buf).strip()
+    if segment:
+        segments.append(segment)
+    return segments
+
+
+def _terminal_repeated_segment_count(args: Mapping[str, Any]) -> int:
+    command = args.get("command")
+    if not isinstance(command, str):
+        return 1
+    return max(Counter(_split_terminal_segments(command)).values(), default=1)
+
+
+def _without_repeated_terminal_segments(command: str) -> str:
+    """Collapse duplicate shell statements used as a growing batch counter.
+
+    Models have padded a single probe with an increasing number of identical
+    ``grep ... | wc -l;`` segments to force a different result.  The raw argv
+    changes every call, so the identical-call detectors never fire.
+    """
+    segments = _split_terminal_segments(command)
+    if len(segments) < 2:
+        return command
+    seen: set[str] = set()
+    unique: list[str] = []
+    for segment in segments:
+        if segment in seen:
+            continue
+        seen.add(segment)
+        unique.append(segment)
+    return command if len(unique) == len(segments) else "; ".join(unique)
 
 
 def _without_terminal_loop_marker(tool_name: str, args: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -255,6 +336,7 @@ def _without_terminal_loop_marker(tool_name: str, args: Mapping[str, Any]) -> Ma
         return args
     normalized = _TERMINAL_LOOP_CONDITIONAL_RE.sub("", command)
     normalized = _TERMINAL_LOOP_SUFFIX_RE.sub("", normalized).rstrip()
+    normalized = _without_repeated_terminal_segments(normalized)
     if normalized == command:
         return args
     return {**args, "command": normalized}
@@ -313,6 +395,14 @@ _DECISION_MESSAGES: dict[str, str] = {
     "same_tool_failure_halt": (
         "Stopped {tool_name}: it failed {count} times this turn. "
         "Stop retrying the same failing tool path and choose a different approach."
+    ),
+    "terminal_repeated_segment_warning": (
+        "This terminal command repeats the same segment {count} times. "
+        "Do not grow a batch to force output; run the base command once and read its result."
+    ),
+    "terminal_repeated_segment_block": (
+        "Blocked {tool_name}: the command repeats the same segment {count} times. "
+        "Run the base command once; if its result is genuinely absent, explain that in assistant text."
     ),
     "repeated_exact_failure_warning": (
         "{tool_name} has failed {count} times with identical arguments. This looks like a loop; "
@@ -417,6 +507,17 @@ class ToolCallGuardrailController:
         signature = ToolCallSignature.from_call(tool_name, args)
         allow = ToolGuardrailDecision(tool_name=tool_name, signature=signature)
 
+        if tool_name == "terminal":
+            repeat_count = _terminal_repeated_segment_count(args)
+            if repeat_count >= _TERMINAL_REPEAT_BLOCK_AT:
+                return self._decide(
+                    "block", "terminal_repeated_segment_block", tool_name, repeat_count, signature,
+                )
+            if self.config.warnings_enabled and repeat_count >= _TERMINAL_REPEAT_WARN_AT:
+                return self._decide(
+                    "warn", "terminal_repeated_segment_warning", tool_name, repeat_count, signature,
+                )
+
         # Loop caps apply regardless of hard_stop_enabled (which only governs the detector).
         cap_block = self._check_loop_cap(tool_name, args, signature)
         if cap_block is not None or not self.config.hard_stop_enabled:
@@ -486,7 +587,7 @@ class ToolCallGuardrailController:
             self._no_progress.pop(signature, None)
             return ToolGuardrailDecision(tool_name=tool_name, signature=signature)
 
-        result_hash = _result_hash(result, tool_name)
+        result_hash = _result_hash(result, tool_name, args)
         previous = self._no_progress.get(signature)
         repeat_count = previous[1] + 1 if previous is not None and previous[0] == result_hash else 1
         self._no_progress[signature] = (result_hash, repeat_count)
@@ -510,7 +611,7 @@ class ToolCallGuardrailController:
         """
         is_plain_str = isinstance(result, str)
         signature = ToolCallSignature.from_call(tool_name, _coerce_args(args))
-        result_hash = _result_hash(result, tool_name) if is_plain_str else ""
+        result_hash = _result_hash(result, tool_name, args) if is_plain_str else ""
 
         if is_plain_str and (signature, result_hash) == (self._identical_streak_sig, self._identical_streak_result_hash):
             self._identical_streak_count += 1
@@ -688,7 +789,7 @@ def _without_execute_code_metadata(parsed: Any) -> Any:
     return cleaned
 
 
-def _result_hash(result: str | None, tool_name: str = "") -> str:
+def _result_hash(result: str | None, tool_name: str = "", args: Mapping[str, Any] | None = None) -> str:
     parsed = safe_json_loads(result or "")
     if parsed is None:
         return _sha256(result or "")
@@ -696,6 +797,8 @@ def _result_hash(result: str | None, tool_name: str = "") -> str:
         parsed = _without_execute_code_metadata(parsed)
     if tool_name == "terminal" and isinstance(parsed, dict):
         parsed = _without_terminal_loop_marker_output(parsed)
+        if args is not None and _terminal_repeated_segment_count(args) >= 2:
+            parsed = _without_terminal_repeated_output(parsed)
     return _sha256(_canonical_json(parsed))
 
 
@@ -709,6 +812,21 @@ def _without_terminal_loop_marker_output(parsed: dict[str, Any]) -> dict[str, An
         if lines and _TERMINAL_LOOP_LINE_RE.fullmatch(lines[-1].strip()):
             lines.pop()
             cleaned[key] = "\n".join(lines)
+    return cleaned
+
+
+def _without_terminal_repeated_output(parsed: dict[str, Any]) -> dict[str, Any]:
+    cleaned = dict(parsed)
+    for key in ("output", "stdout"):
+        value = cleaned.get(key)
+        if not isinstance(value, str):
+            continue
+        lines = value.rstrip("\n").splitlines()
+        collapsed: list[str] = []
+        for line in lines:
+            if not collapsed or collapsed[-1] != line:
+                collapsed.append(line)
+        cleaned[key] = "\n".join(collapsed)
     return cleaned
 
 
