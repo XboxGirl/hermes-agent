@@ -37,7 +37,7 @@ class TestTrimError:
 
 
 class TestDetectToolFailureTerminal:
-    """terminal: non-zero exit_code is the canonical failure signal."""
+    """terminal: only execution failures count; positive exit codes are command output."""
 
     def test_success_returns_no_suffix(self):
         result = json.dumps({"output": "ok\n", "exit_code": 0})
@@ -72,12 +72,22 @@ class TestDetectToolFailureTerminal:
         assert "hermes setup terminal" in suffix
         assert "Terminal backend degraded:" not in suffix
 
-    def test_nonzero_dict_result_is_a_failure(self):
-        """An already-parsed terminal result (a plugin tool_execution middleware may hand back the
-        dict instead of the JSON string) must classify like its JSON form (#111815)."""
-        is_failure, suffix = _detect_tool_failure("terminal", {"exit_code": 2})
+    def test_positive_exit_without_error_is_not_a_failure(self):
+        """diff/grep/test return 1 for normal "different/no match"; that is output, not failure."""
+        assert _detect_tool_failure("terminal", {"exit_code": 2}) == (False, "")
+        assert _detect_tool_failure("terminal", json.dumps({"output": "different", "exit_code": 1})) == (False, "")
+
+    def test_exit_with_error_is_a_failure(self):
+        """An already-parsed terminal result must classify like its JSON form (#111815)."""
+        is_failure, suffix = _detect_tool_failure("terminal", {"exit_code": 2, "error": "boom"})
         assert is_failure is True
-        assert suffix == " [exit 2]"
+        assert suffix == " [boom]"
+
+    def test_negative_exit_is_a_signal_failure(self):
+        assert _detect_tool_failure("terminal", {"exit_code": -9}) == (True, " [signal 9]")
+
+    def test_timeout_is_a_failure_even_with_exit_zero(self):
+        assert _detect_tool_failure("terminal", {"exit_code": 0, "hermes_timed_out": True}) == (True, " [timed out]")
 
     def test_multimodal_envelope_dict_is_still_a_success(self):
         envelope = {"_multimodal": True, "content": [{"type": "text", "text": "screenshot taken"}]}

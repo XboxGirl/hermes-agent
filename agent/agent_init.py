@@ -1246,14 +1246,16 @@ def _apply_display_config(agent, _agent_cfg, platform):
     agent._stream_5xx_probe_ts = None  # monotonic time of the last streaming-5xx unmask probe
 
     try:
+        _kanban_worker = bool(os.environ.get("HERMES_KANBAN_TASK"))
         _worker_non_interactive = bool(
             os.environ.get("HERMES_SINGLE_QUERY_SESSION")
-            or os.environ.get("HERMES_KANBAN_TASK")
+            or _kanban_worker
         )
         agent._tool_guardrails = ToolCallGuardrailController(
             ToolCallGuardrailConfig.from_mapping(
                 _agent_cfg.get("tool_loop_guardrails", {}), platform=platform,
                 non_interactive=True if _worker_non_interactive else None,
+                kanban_worker=_kanban_worker,
             )
         )
     except Exception as _tlg_err:

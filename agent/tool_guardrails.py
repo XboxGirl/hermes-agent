@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import deque
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Mapping
@@ -125,6 +126,7 @@ class ToolCallGuardrailConfig:
     exact_failure_block_after: int = 5
     same_tool_failure_warn_after: int = 3
     same_tool_failure_halt_after: int = 8
+    kanban_worker: bool = False
     no_progress_warn_after: int = 2
     no_progress_block_after: int = 5
     idempotent_tools: frozenset[str] = field(default_factory=lambda: IDEMPOTENT_TOOL_NAMES)
@@ -135,6 +137,7 @@ class ToolCallGuardrailConfig:
     def from_mapping(
         cls, data: Mapping[str, Any] | None, *, platform: str | None = None,
         non_interactive: bool | None = None,
+        kanban_worker: bool = False,
     ) -> "ToolCallGuardrailConfig":
         """Build config from `tool_loop_guardrails`; nested ``warn_after`` / ``hard_stop_after`` win over flat legacy keys.
 
@@ -157,7 +160,8 @@ class ToolCallGuardrailConfig:
             return _int_at_least(nested, getattr(d, name), 1)
 
         thresholds = {name: threshold(name, *src) for name, src in _THRESHOLD_SOURCES.items()}
-        return cls(loop_caps=LoopCapConfig.from_mapping(data.get("loop_caps")), **flags, **thresholds)
+        return cls(loop_caps=LoopCapConfig.from_mapping(data.get("loop_caps")), **flags, **thresholds,
+                   kanban_worker=bool(kanban_worker))
 
 
 @dataclass(frozen=True)
@@ -179,7 +183,7 @@ class ToolCallSignature:
 
     @classmethod
     def from_call(cls, tool_name: str, args: Mapping[str, Any] | None) -> "ToolCallSignature":
-        return cls(tool_name=tool_name, args_hash=_sha256(canonical_tool_args(args or {})))
+        return cls(tool_name=tool_name, args_hash=_sha256(canonical_tool_args(_without_terminal_loop_marker(tool_name, args or {}))))
 
     def to_metadata(self) -> dict[str, str]:
         """Return public metadata without raw argument values."""
@@ -223,6 +227,39 @@ def canonical_tool_args(args: Mapping[str, Any]) -> str:
     return _canonical_json(args)
 
 
+_TERMINAL_LOOP_MARKER = r"(?:f|yes|no|ok|done|marker|tick|attempt|try|iter|loop)[_-]?\d{1,12}"
+_TERMINAL_LOOP_SUFFIX_RE = re.compile(
+    rf"(?:\s*;\s*|\s+&&\s+|\s*\n\s*)echo\s+(['\"]?){_TERMINAL_LOOP_MARKER}\1\s*$",
+    re.IGNORECASE,
+)
+_TERMINAL_LOOP_CONDITIONAL_RE = re.compile(
+    rf"\s*&&\s*echo\s+(['\"]?){_TERMINAL_LOOP_MARKER}\1"
+    rf"\s*\|\|\s*echo\s+(['\"]?){_TERMINAL_LOOP_MARKER}\2\s*$",
+    re.IGNORECASE,
+)
+_TERMINAL_LOOP_LINE_RE = re.compile(rf"^(?:{_TERMINAL_LOOP_MARKER})$", re.IGNORECASE)
+
+
+def _without_terminal_loop_marker(tool_name: str, args: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Ignore a trailing ``; echo f235`` counter used only to defeat replay detection.
+
+    Review workers have re-issued the same failing probe with an incrementing marker
+    (``echo f235`` / ``echo no985``) hundreds of times.  The marker changes the raw
+    argv and stdout on every call, so the identical-call streak never formed even
+    though the command under test never changed.
+    """
+    if tool_name != "terminal":
+        return args
+    command = args.get("command")
+    if not isinstance(command, str):
+        return args
+    normalized = _TERMINAL_LOOP_CONDITIONAL_RE.sub("", command)
+    normalized = _TERMINAL_LOOP_SUFFIX_RE.sub("", normalized).rstrip()
+    if normalized == command:
+        return args
+    return {**args, "command": normalized}
+
+
 def classify_tool_failure(tool_name: str, result: str | None) -> tuple[bool, str]:
     """Fallback classifier used only when callers don't pass ``failed``; mirrors
     ``agent.display._detect_tool_failure`` so the guardrail never disagrees with the CLI's ``[error]`` tag."""
@@ -238,8 +275,21 @@ def classify_tool_failure(tool_name: str, result: str | None) -> tuple[bool, str
 
     if tool_name == "terminal":
         data = safe_json_loads(result)
-        exit_code = data.get("exit_code") if isinstance(data, dict) else None
-        return (True, f" [exit {exit_code}]") if exit_code is not None and exit_code != 0 else (False, "")
+        if not isinstance(data, dict):
+            return False, ""
+        # A positive process exit status is output, not a harness failure:
+        # diff/grep/test/merge-base legitimately return 1 for "different/no match".
+        if data.get("timed_out") is True or data.get("hermes_timed_out") is True:
+            return True, " [timed out]"
+        if data.get("status") == "degraded":
+            return True, " [degraded]"
+        err_msg = data.get("error")
+        if err_msg:
+            return True, f" [{err_msg}]"
+        exit_code = data.get("exit_code")
+        if isinstance(exit_code, (int, float)) and exit_code < 0:
+            return True, f" [signal {int(-exit_code)}]"
+        return False, ""
 
     if tool_name == "memory":
         data = safe_json_loads(result)
@@ -417,7 +467,11 @@ class ToolCallGuardrailController:
             if warnings and same_count >= self.config.same_tool_failure_warn_after:
                 return self._decide(
                     "warn", "same_tool_failure_warning", tool_name, same_count, signature,
-                    message=_tool_failure_recovery_hint(tool_name, same_count),
+                    message=_tool_failure_recovery_hint(
+                        tool_name, same_count,
+                        kanban_worker=self.config.kanban_worker,
+                        escalated=same_count > self.config.same_tool_failure_warn_after,
+                    ),
                 )
             return ToolGuardrailDecision(tool_name=tool_name, count=exact_count, signature=signature)
 
@@ -582,24 +636,33 @@ def append_toolguard_guidance(result: str, decision: ToolGuardrailDecision) -> s
     return (result or "") + f"\n\n[{label}: {decision.code}; count={decision.count}; {decision.message}]"
 
 
-def _tool_failure_recovery_hint(tool_name: str, count: int) -> str:
+def _tool_failure_recovery_hint(
+    tool_name: str, count: int, *, kanban_worker: bool = False, escalated: bool = False,
+) -> str:
     """Action-oriented guidance for recovering from repeated tool failures."""
     common = (
         f"{tool_name} has failed {count} times this turn. This looks like a loop. "
-        "Do not switch to text-only replies; keep using tools, but diagnose before retrying. "
-        "First inspect the latest error/output and verify your assumptions. "
+        "Stop retrying and explain in normal assistant text what you learned, what you tried, "
+        "and what is blocking you. Do not put reasoning inside shell echo arguments or append "
+        "echo statements just to change the exit status. "
     )
     if tool_name == "terminal":
-        return common + (
-            "For terminal failures, run a small diagnostic such as `pwd && ls -la` "
-            "in the same tool, then try an absolute path, a simpler command, a different "
-            "working directory, or a different tool such as read_file/write_file/patch."
+        common += (
+            "For terminal failures, inspect the output first; run one small diagnostic such as "
+            "`pwd && ls -la`, then try an absolute path, a simpler command, a different working "
+            "directory, or a different tool such as read_file/write_file/patch."
         )
-    return common + (
-        "Try different arguments, a narrower query/path, an absolute path when relevant, "
-        "or a different tool that can make progress. If the blocker is external, report "
-        "the blocker after one diagnostic attempt instead of repeating the same failing path."
-    )
+    else:
+        common += (
+            "Try different arguments, a narrower query/path, an absolute path when relevant, "
+            "or a different tool that can make progress."
+        )
+    if escalated and kanban_worker:
+        common += (
+            " If this is a genuinely external blocker and one diagnostic retry has not helped, "
+            "call `kanban_block(reason=...)` with the concrete blocker instead of retrying again."
+        )
+    return common
 
 
 def _ordinal(count: int) -> str:
@@ -631,7 +694,22 @@ def _result_hash(result: str | None, tool_name: str = "") -> str:
         return _sha256(result or "")
     if tool_name == "execute_code":
         parsed = _without_execute_code_metadata(parsed)
+    if tool_name == "terminal" and isinstance(parsed, dict):
+        parsed = _without_terminal_loop_marker_output(parsed)
     return _sha256(_canonical_json(parsed))
+
+
+def _without_terminal_loop_marker_output(parsed: dict[str, Any]) -> dict[str, Any]:
+    cleaned = dict(parsed)
+    for key in ("output", "stdout"):
+        value = cleaned.get(key)
+        if not isinstance(value, str):
+            continue
+        lines = value.rstrip("\n").splitlines()
+        if lines and _TERMINAL_LOOP_LINE_RE.fullmatch(lines[-1].strip()):
+            lines.pop()
+            cleaned[key] = "\n".join(lines)
+    return cleaned
 
 
 _BOOL_WORDS = {w: True for w in ("1", "true", "yes", "on", "enabled")} | {w: False for w in ("0", "false", "no", "off", "disabled")}

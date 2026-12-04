@@ -190,24 +190,27 @@ def test_same_tool_failure_warning_tells_model_to_recover_with_tools():
     guardrails.after_call(
         "terminal",
         {"command": "bad-1"},
-        json.dumps({"exit_code": 1}),
+        json.dumps({"exit_code": 1, "error": "boom"}),
         failed=True,
     )
     guardrails.after_call(
         "terminal",
         {"command": "bad-2"},
-        json.dumps({"exit_code": 1}),
+        json.dumps({"exit_code": 1, "error": "boom"}),
         failed=True,
     )
     tc = _mock_tool_call("terminal", json.dumps({"command": "bad-3"}), "c-recover")
     msg = SimpleNamespace(content="", tool_calls=[tc])
     messages = []
 
-    with patch("model_tools.handle_function_call", return_value=json.dumps({"exit_code": 1})):
+    with patch("model_tools.handle_function_call", return_value=json.dumps({"exit_code": 1, "error": "boom"})):
         agent._execute_tool_calls_sequential(msg, messages, "task-1")
 
     content = messages[0]["content"]
     assert "same_tool_failure_warning" in content
+    assert "Stop retrying and explain in normal assistant text" in content
+    assert "echo arguments" in content
+    assert "Do not switch to text-only replies" not in content
 
 
 def test_config_enabled_hard_stop_concurrent_path_does_not_submit_blocked_calls_and_preserves_result_order():

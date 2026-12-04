@@ -1012,15 +1012,23 @@ def _detect_tool_failure(tool_name: str, result: Any) -> tuple[bool, str]:
     if isinstance(data, dict) and data.get("user_summary"):
         return True, f" [{_tail_trunc(str(data['user_summary']), _DEGRADED_SUFFIX_MAX_LEN)}]"
 
-    # Terminal: non-zero exit code is the canonical failure signal.
+    # Terminal: a positive exit code is command output, not a harness failure.
+    # diff/grep/test/merge-base return 1 for normal "different/no match" results.
+    # Only execution failures (timeout, signal, degraded backend, explicit error) count.
     if tool_name == "terminal":
-        exit_code = data.get("exit_code") if isinstance(data, dict) else None
-        if exit_code is None or exit_code == 0:
+        if not isinstance(data, dict):
             return False, ""
+        if data.get("timed_out") is True or data.get("hermes_timed_out") is True:
+            return True, " [timed out]"
         if data.get("status") == "degraded":
             return True, _degraded_suffix(data)
         err_msg = data.get("error")
-        return True, f" [{_trim_error(str(err_msg))}]" if err_msg else t("display.failure.exit_code", code=exit_code)
+        if err_msg:
+            return True, f" [{_trim_error(str(err_msg))}]"
+        exit_code = data.get("exit_code")
+        if isinstance(exit_code, (int, float)) and exit_code < 0:
+            return True, f" [signal {int(-exit_code)}]"
+        return False, ""
 
     if isinstance(data, dict):
         failed = data.get("success") is False

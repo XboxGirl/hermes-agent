@@ -434,6 +434,45 @@ def test_identical_streak_ignores_volatile_execution_metadata():
     assert halt.code == "identical_call_streak_halt"
 
 
+def test_identical_streak_ignores_terminal_counter_suffixes():
+    # Review workers appended an incrementing marker (`echo f235`, or
+    # `&& echo yes985 || echo no985`) to the same probe, changing both argv and
+    # stdout on every replay. The marker is not evidence of progress.
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, no_progress_block_after=5)
+    )
+
+    def result(n):
+        return json.dumps({"output": f"no{n}", "exit_code": 0, "error": None})
+
+    for n in range(4):
+        args = {"command": f"git merge-base --is-ancestor a b && echo yes{n} || echo no{n}"}
+        controller.observe_call("terminal", args, result(n), failed=False)
+        assert controller.halt_decision is None, f"halted early at {n}"
+    args = {"command": "git merge-base --is-ancestor a b && echo yes4 || echo no4"}
+    controller.observe_call("terminal", args, result(4), failed=False)
+    halt = controller.halt_decision
+    assert halt is not None, "counter suffix defeated the identical-call streak"
+    assert halt.code == "identical_call_streak_halt"
+
+
+def test_identical_streak_ignores_semicolon_terminal_counter_suffix():
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, no_progress_block_after=5)
+    )
+    for n in range(4):
+        args = {"command": f"uv run python -m tests.emu.coverage_targets src/Debug.c 2>/dev/null | head -2; echo f{n}"}
+        result = json.dumps({"output": f"0 functions, 0 uncovered instructions\nf{n}", "exit_code": 0})
+        controller.observe_call("terminal", args, result, failed=False)
+        assert controller.halt_decision is None, f"halted early at {n}"
+    args = {"command": "uv run python -m tests.emu.coverage_targets src/Debug.c 2>/dev/null | head -2; echo f4"}
+    result = json.dumps({"output": "0 functions, 0 uncovered instructions\nf4", "exit_code": 0})
+    controller.observe_call("terminal", args, result, failed=False)
+    halt = controller.halt_decision
+    assert halt is not None, "semicolon counter suffix defeated the identical-call streak"
+    assert halt.code == "identical_call_streak_halt"
+
+
 def test_identical_streak_still_resets_when_real_output_changes():
     controller = ToolCallGuardrailController(
         ToolCallGuardrailConfig(hard_stop_enabled=True, no_progress_block_after=3)
@@ -484,3 +523,37 @@ def test_execute_code_replay_streak_notice_fires_on_warn_only_desktop_config():
     assert notices[:2] == [None, None]
     assert all(n is not None and "consecutive identical call to execute_code" in n for n in notices[2:]), notices
     assert controller.halt_decision is None, "warn-only surfaces must not halt"
+
+
+def test_terminal_positive_exit_is_output_not_tool_failure():
+    # diff/grep/test/merge-base use exit 1 for normal "different/no match" outcomes.
+    assert classify_tool_failure("terminal", json.dumps({"output": "different", "exit_code": 1})) == (False, "")
+    assert classify_tool_failure("terminal", '{"exit_code": 2}') == (False, "")
+
+
+def test_terminal_execution_failures_still_classify_as_failures():
+    assert classify_tool_failure("terminal", '{"exit_code": 2, "error": "boom"}')[0] is True
+    assert classify_tool_failure("terminal", '{"exit_code": -9}') == (True, " [signal 9]")
+    assert classify_tool_failure("terminal", '{"exit_code": 0, "hermes_timed_out": true}') == (True, " [timed out]")
+    assert classify_tool_failure("terminal", '{"exit_code": -1, "status": "degraded"}') == (True, " [degraded]")
+
+
+def test_same_tool_failure_hint_escalates_to_kanban_block_only_after_first_warning():
+    controller = ToolCallGuardrailController(ToolCallGuardrailConfig(kanban_worker=True))
+    messages = []
+    for i in range(1, 5):
+        d = controller.after_call("terminal", {"command": f"bad-{i}"}, '{"exit_code": 1}', failed=True)
+        messages.append(d.message)
+    assert "kanban_block" not in messages[2], "the first warning should leave room to self-correct"
+    assert "kanban_block(reason=...)" in messages[3], "the second warning should offer the block fallback"
+    assert "echo arguments" in messages[2]
+    assert "Do not switch to text-only replies" not in messages[2]
+
+
+def test_same_tool_failure_hint_never_mentions_kanban_block_for_other_agents():
+    controller = ToolCallGuardrailController(ToolCallGuardrailConfig(kanban_worker=False))
+    messages = []
+    for i in range(1, 5):
+        d = controller.after_call("terminal", {"command": f"bad-{i}"}, '{"exit_code": 1}', failed=True)
+        messages.append(d.message)
+    assert all("kanban_block" not in message for message in messages)
