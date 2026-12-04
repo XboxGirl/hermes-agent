@@ -1906,6 +1906,10 @@ DEFAULT_CONFIG = {
         # early failure evidence from long-running workers.
         "worker_log_rotate_bytes": 2 * 1024 * 1024,
         "worker_log_backup_count": 1,
+        # Preload the assignee's five most recent completed runs on OTHER cards into each worker
+        # prompt. Off by default: unrelated card summaries can prime cross-task drift and
+        # board-wide merge-order reasoning. Enable only when role continuity is worth that risk.
+        "worker_context_role_history": False,
         # Profile for the root/orchestration task after Triage decomposition; "" = default profile.
         # Does not control the decomposer LLM path (see auxiliary.kanban_decomposer).
         "orchestrator_profile": "",

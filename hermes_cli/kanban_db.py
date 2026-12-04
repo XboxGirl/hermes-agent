@@ -4060,14 +4060,31 @@ def schedule_task(
 
 # --- Worker context builder (what a spawned worker sees) ---
 
-def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
+
+def _worker_context_role_history_enabled() -> bool:
+    """Read ``kanban.worker_context_role_history`` (default: disabled)."""
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config()
+    except Exception:
+        return False
+    kanban_cfg = cfg.get("kanban") if isinstance(cfg, dict) else None
+    return bool(kanban_cfg.get("worker_context_role_history", False)) if isinstance(kanban_cfg, dict) else False
+
+
+def build_worker_context(
+    conn: sqlite3.Connection, task_id: str, *, include_role_history: Optional[bool] = None,
+) -> str:
     """Everything a worker should read about its task: header, body,
-    attachments, prior attempts, done-parent handoffs, the assignee's recent
-    work, comments. Lists are tail-capped and fields char-capped
+    attachments, prior attempts, done-parent handoffs, optional assignee
+    role history, comments. Lists are tail-capped and fields char-capped
     (``_CTX_MAX_*``) so the prompt stays bounded on pathological boards."""
     task = get_task(conn, task_id)
     if not task:
         raise ValueError(f"unknown task {task_id}")
+    if include_role_history is None:
+        include_role_history = _worker_context_role_history_enabled()
     # One clock reading so every relative age in this rendering agrees.
     now = int(time.time())
     lines: list[str] = []
@@ -4075,7 +4092,8 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     _ctx_attachments(lines, list_attachments(conn, task_id))
     _ctx_prior_attempts(lines, conn, task_id, now)
     _ctx_parent_results(lines, conn, task_id, now)
-    _ctx_role_history(lines, conn, task, now)
+    if include_role_history:
+        _ctx_role_history(lines, conn, task, now)
     _ctx_comments(lines, list_comments(conn, task_id), now)
     return "\n".join(lines).rstrip() + "\n"
 
