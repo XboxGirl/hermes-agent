@@ -453,6 +453,13 @@ def _install_single_query_signal_handlers(cli):
     import signal as _signal
 
     def _kill_foreground_and_exit(*_):
+        # OpenCode ACP transport: the persistent `opencode acp` child, and the
+        # build/test tools it spawned, live in their OWN session/process group.
+        # The worker's os._exit would orphan them mid-turn (the card is blocked
+        # but the session keeps working) — group-kill them first.
+        with suppress(Exception):
+            from agent.opencode_runtime import close_opencode_runtime
+            close_opencode_runtime(getattr(cli, "agent", None), graceful=False)
         # The worker's command runs in its own process group: SIGKILL it or it outlives os._exit.
         with suppress(Exception):
             from tools.environments.base import kill_live_foreground_processes

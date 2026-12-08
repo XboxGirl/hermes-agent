@@ -19,6 +19,7 @@ import contextlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -129,12 +130,18 @@ class OpencodeACPClient:
         self._next_id = 1
         self._stop = threading.Event()
         self._reader: threading.Thread | None = None
+        # Process-group id captured at spawn (POSIX), so shutdown can signal the
+        # group even after the group LEADER has already exited.
+        self._pgid: int | None = None
 
     # -- lifecycle -----------------------------------------------------
     def start(self) -> dict[str, Any]:
         binpath = self.opencode_bin or shutil.which("opencode") or os.environ.get("OPENCODE_BIN")
         if not binpath:
             raise OpencodeACPError("opencode binary not found on PATH")
+        # Own session/process group: on shutdown we signal the GROUP, so the
+        # bash/tool children opencode spawns (builds, tests) die with it instead
+        # of outliving a SIGTERM'd kanban worker (#76196 class).
         self._proc = subprocess.Popen(
             [binpath, *(self.opencode_args or ["acp"])],
             cwd=self.cwd,
@@ -143,7 +150,11 @@ class OpencodeACPClient:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            start_new_session=True,
         )
+        if os.name != "nt" and hasattr(os, "getpgid"):
+            with contextlib.suppress(OSError):
+                self._pgid = os.getpgid(self._proc.pid)
         threading.Thread(target=self._drain_stderr, daemon=True, name="opencode-acp-stderr").start()
         self._reader = threading.Thread(target=self._read_loop, daemon=True, name="opencode-acp-reader")
         self._reader.start()
@@ -198,6 +209,28 @@ class OpencodeACPClient:
             with contextlib.suppress(Exception):
                 self.notify("session/cancel", {"sessionId": self.session_id})
 
+    def _signal_group(self, proc: subprocess.Popen, sig: int) -> None:
+        """Signal the child's whole process group when it leads one (POSIX).
+
+        The child is started with ``start_new_session=True``, so the tool
+        subprocesses opencode spawns share its group; a bare ``proc.kill()``
+        would orphan them. The pgid captured at spawn survives the leader's
+        exit, so a group SIGKILL still reaches grandchildren. On Windows there
+        is no process group: fall back to a single-process signal.
+        """
+        pgid = self._pgid
+        if pgid is None and os.name != "nt" and hasattr(os, "getpgid"):
+            with contextlib.suppress(OSError):
+                pgid = os.getpgid(proc.pid)
+        if pgid is not None and hasattr(os, "killpg"):
+            try:
+                os.killpg(pgid, sig)
+                return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        with contextlib.suppress(Exception):
+            proc.send_signal(sig)
+
     def close(self, graceful_secs: float = 3.0) -> None:
         self._stop.set()
         sid = self.session_id
@@ -211,12 +244,34 @@ class OpencodeACPClient:
             return
         with contextlib.suppress(Exception):
             if proc.poll() is None:
-                proc.terminate()
+                self._signal_group(proc, signal.SIGTERM)
                 proc.wait(timeout=graceful_secs)
+        # Group SIGKILL unconditionally: the leader may be gone while a tool
+        # child it spawned still lives in the same (captured) group.
+        with contextlib.suppress(Exception):
+            self._signal_group(proc, signal.SIGKILL)
+        self._fail_all_pending("transport closed")
+
+    def kill(self, grace_secs: float = 1.0) -> None:
+        """Immediate group SIGTERM->SIGKILL for a hard-exit path.
+
+        No session RPCs: the caller is inside a signal handler about to
+        ``os._exit`` and cannot wait on the stdio channel. Killing the group
+        takes ``opencode acp`` and the tools it spawned down together.
+        """
+        self._stop.set()
+        proc = self._proc
+        if proc is None:
+            return
         with contextlib.suppress(Exception):
             if proc.poll() is None:
-                proc.kill()
-        self._fail_all_pending("transport closed")
+                self._signal_group(proc, signal.SIGTERM)
+                proc.wait(timeout=grace_secs)
+        # Group SIGKILL unconditionally: the leader may be gone while a tool
+        # child it spawned still lives in the same (captured) group.
+        with contextlib.suppress(Exception):
+            self._signal_group(proc, signal.SIGKILL)
+        self._fail_all_pending("transport killed")
 
     # -- turn ----------------------------------------------------------
     def prompt(self, text: str, *, timeout_secs: float | None = None) -> str:

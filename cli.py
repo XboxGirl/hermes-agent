@@ -514,6 +514,14 @@ def _run_cleanup(*, notify_session_finalize: bool = True):
         # See #36823.
         _reset_terminal_input_modes_on_exit()
 
+        # The OpenCode ACP transport child outlives a normal exit too, and keeps
+        # its in-flight turn running after the card left 'running' (#76196 class).
+        try:
+            from agent.opencode_runtime import close_opencode_runtime
+            close_opencode_runtime(_active_agent_ref, graceful=True)
+        except Exception as e:
+            logger.warning("CLI cleanup opencode runtime close failed: %s", e, exc_info=True)
+
         for step, swallow in _CLEANUP_STEPS:
             with suppress(swallow):
                 globals()[step]()

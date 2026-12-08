@@ -693,6 +693,27 @@ def _close_client(agent) -> None:
     agent._opencode_client = None
 
 
+def close_opencode_runtime(agent, *, graceful: bool = True) -> None:
+    """Close the persistent ACP child for an agent that is shutting down.
+
+    Unlike the mid-run ``_close_client`` path, this is reached from process
+    shutdown (the kanban hard-exit signal handler and ``_run_cleanup``). Without
+    it the ``opencode acp`` child outlives a SIGTERM'd worker and keeps running
+    its in-flight turn against a card that no longer owns it (#76196 class).
+    ``graceful=False`` (signal handler) group-kills without the session RPCs.
+    """
+    client = getattr(agent, "_opencode_client", None)
+    if client is None:
+        return
+    try:
+        if graceful:
+            client.close()
+        else:
+            client.kill()
+    finally:
+        agent._opencode_client = None
+
+
 _OPENCODE_TOOL_NAMES = {
     "bash": "terminal", "shell": "terminal", "terminal": "terminal",
     "exec": "terminal", "execute": "terminal", "run": "terminal",

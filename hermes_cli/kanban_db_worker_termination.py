@@ -1,0 +1,99 @@
+"""Worker-process teardown for kanban status transitions.
+
+Split out of the ``hermes_cli.kanban_db`` facade to keep the transition layer
+under its code-health cap. Both functions run AFTER the status transaction
+commits: ``_terminate_reclaimed_worker`` polls up to ~5 s for SIGTERM->SIGKILL
+and must never hold the write lock.
+
+They late-import ``kanban_db`` (the facade imports this sibling at its tail), so
+monkeypatching ``kb._terminate_reclaimed_worker`` / ``kb._pid_alive`` still
+reaches the call site.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from typing import Optional
+
+
+def _terminate_operator_taken_worker(
+    conn: sqlite3.Connection, task_id: str, run_id: Optional[int], *,
+    event_kind: str, signal_fn=None,
+) -> None:
+    """End the OS worker that an operator just took the card away from.
+
+    ``archive_task`` established this contract (#76196): clearing ``worker_pid``
+    in the DB alone leaves the worker — and, under an ACP transport, its agent
+    child — running against a card nothing tracks anymore. Only operator
+    transitions (``expected_run_id is None``) call this; a worker ending its own
+    run must not signal itself, and ``pid == os.getpid()`` refuses the env-less
+    caller that happens to be the worker. ``_end_run`` retains pid/claim/fingerprint
+    on the closed run row, so the capture is read back here rather than threaded
+    through every caller.
+    """
+    from hermes_cli import kanban_db as kb
+
+    if run_id is None:
+        return
+    row = conn.execute(
+        "SELECT worker_pid, claim_lock, worker_started_at FROM task_runs WHERE id = ?",
+        (run_id,),
+    ).fetchone()
+    if row is None or not row["worker_pid"] or int(row["worker_pid"]) == os.getpid():
+        return
+    termination = kb._terminate_reclaimed_worker(
+        row["worker_pid"], row["claim_lock"], signal_fn=signal_fn,
+        started_at=row["worker_started_at"])
+    with kb.write_txn(conn):
+        kb._append_event(conn, task_id, event_kind, termination, run_id=run_id)
+
+
+def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> bool:
+    """Archive a task; a *running* task's host-local worker is terminated.
+
+    Clearing ``worker_pid`` in the DB alone left the OS process running past its
+    own archive — it kept executing (and pushing work) against a task nothing
+    tracked anymore (#76196). Snapshot pid+claim inside the archive txn so the
+    kill is contingent on THIS caller winning the archive transition (a losing
+    concurrent archiver must never signal the pid); the kill itself runs after
+    commit — ``_poll_worker_exit`` can wait ~5 s and must not hold the write
+    lock. Post-release kill is safe here because ``archived`` is terminal: no
+    dispatcher can spawn a duplicate worker off the released claim. The
+    termination outcome lands as its own ``archive_worker_termination`` event so
+    the ``archived`` event stays atomic with the status flip.
+    """
+    from hermes_cli import kanban_db as kb
+
+    with kb.write_txn(conn):
+        row = conn.execute(
+            "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if not row:
+            return False
+        was_running = row["status"] == "running"
+        prev_pid, prev_lock, prev_started = row["worker_pid"], row["claim_lock"], row["worker_started_at"]
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'archived', "
+            "    claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+            "WHERE id = ? AND status != 'archived'", (task_id,),
+        )
+        if cur.rowcount != 1:
+            return False
+        # Archived mid-run (dashboard): close the run so history isn't orphaned.
+        run_id = kb._end_run(
+            conn, task_id, outcome="reclaimed", status="reclaimed",
+            summary="task archived with run still active",
+        )
+        kb._append_event(conn, task_id, "archived", None, run_id=run_id)
+    if was_running:
+        termination = kb._terminate_reclaimed_worker(
+            prev_pid, prev_lock, signal_fn=signal_fn, started_at=prev_started)
+        with kb.write_txn(conn):
+            kb._append_event(conn, task_id, "archive_worker_termination", termination, run_id=run_id)
+    # ``archived`` parents no longer block children; promote them now.
+    kb.recompute_ready(conn)
+    # Reap the workspace on archive too (never-completed tasks kept it forever).
+    kb._cleanup_workspace(conn, task_id)
+    return True

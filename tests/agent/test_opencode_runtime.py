@@ -486,3 +486,41 @@ def test_ensure_task_dir_wipes_clean_pushed_worktree(tmp_path, monkeypatch):
     assert wt.is_dir()
     assert not (wt / ".git").exists()
     assert list(wt.iterdir()) == []
+
+
+def test_close_opencode_runtime_graceful_closes_client():
+    calls = []
+
+    class _Client:
+        def close(self):
+            calls.append("close")
+
+        def kill(self):
+            calls.append("kill")
+
+    agent = SimpleNamespace(_opencode_client=_Client())
+    rt.close_opencode_runtime(agent)
+    assert calls == ["close"]
+    assert agent._opencode_client is None
+
+
+def test_close_opencode_runtime_hard_kill_for_signal_path():
+    """The kanban hard-exit handler passes graceful=False: group-kill, no RPCs."""
+    calls = []
+
+    class _Client:
+        def close(self):
+            calls.append("close")
+
+        def kill(self):
+            calls.append("kill")
+
+    agent = SimpleNamespace(_opencode_client=_Client())
+    rt.close_opencode_runtime(agent, graceful=False)
+    assert calls == ["kill"]
+    assert agent._opencode_client is None
+
+
+def test_close_opencode_runtime_is_noop_without_client():
+    rt.close_opencode_runtime(SimpleNamespace(_opencode_client=None))
+    rt.close_opencode_runtime(None)
