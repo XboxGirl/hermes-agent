@@ -56,7 +56,8 @@ CREATE TABLE tasks (
     worker_pid INTEGER, worker_started_at INTEGER,
     workspace_kind TEXT, workspace_path TEXT, branch_name TEXT, tenant TEXT,
     consecutive_failures INTEGER DEFAULT 0, last_failure_error TEXT,
-    block_kind TEXT, block_recurrences INTEGER DEFAULT 0, max_retries INTEGER
+    block_kind TEXT, block_recurrences INTEGER DEFAULT 0, max_retries INTEGER,
+    last_heartbeat_at INTEGER
 );
 CREATE TABLE task_links (
     parent_id TEXT NOT NULL, child_id TEXT NOT NULL,
@@ -537,3 +538,49 @@ def test_archive_preserves_opencode_task_dir(srv, board):
 def test_bad_limit_is_clamped_not_raised(srv):
     out = json.loads(srv.kanban_comments("t_00000001", limit="not-an-int"))
     assert isinstance(out, list)
+
+
+# -- operator-surface gaps (default-profile MCP only) -------------------------
+
+def test_events_since_cursor(srv):
+    srv.kanban_update_status("t_00000001", "blocked", reason="park")
+    first = json.loads(srv.kanban_events_since("t_00000001", 0, 50))
+    assert first["count"] >= 1 and any(e["kind"] == "blocked" for e in first["events"])
+    second = json.loads(srv.kanban_events_since("t_00000001", first["next_after"], 50))
+    assert second["count"] == 0
+
+
+def test_diagnostics_shape(srv):
+    out = json.loads(srv.kanban_diagnostics())
+    assert set(out["counts"]) == {
+        "stale_claims", "dead_running", "blocked_loops", "leftover_scopes"}
+
+
+def test_reclaim_running_restores_ready_and_stops_worker(srv, board, monkeypatch):
+    _seed_live_claim(board, task_id="t_00000001")
+    monkeypatch.setattr(srv, "_signal_worker", lambda *a, **k: True)
+    monkeypatch.setattr(srv, "_stop_scope", lambda *a, **k: True)
+    out = json.loads(srv.kanban_reclaim("t_00000001", reason="operator reclaim"))
+    assert out["written"] is True and out["retry_status"] == "ready"
+    assert out["run_closed"] == 42 and out["worker_signalled"] and out["scope_stopped"]
+    row = _rows(board, "select status, claim_lock, worker_pid from tasks "
+                       "where id='t_00000001'")[0]
+    assert row["status"] == "ready" and row["claim_lock"] is None and row["worker_pid"] is None
+
+
+def test_assign_and_edit(srv, board):
+    assert json.loads(srv.kanban_assign("t_00000002", assignee="implementer"))["written"] is True
+    assert _rows(board, "select assignee from tasks where id='t_00000002'")[0]["assignee"] == "implementer"
+    assert json.loads(srv.kanban_edit(
+        "t_00000002", title="edited", priority=1))["updated_fields"] == ["title", "priority"]
+    row = _rows(board, "select title, priority from tasks where id='t_00000002'")[0]
+    assert row["title"] == "edited" and row["priority"] == 1
+
+
+def test_writes_refused_inside_a_kanban_card(srv, monkeypatch):
+    """This MCP is the default-profile operator surface; a write from a worker
+    (HERMES_KANBAN_TASK set) must be refused, not silently mutate the board."""
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_worker")
+    out = json.loads(srv.kanban_edit("t_00000002", title="nope"))
+    assert "default-profile operator surface" in out["refused"]
+    assert json.loads(srv.kanban_reclaim("t_00000002"))["refused"].endswith("kanban_* tools")

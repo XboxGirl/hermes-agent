@@ -178,6 +178,22 @@ def _refuse(tool: str, detail: dict) -> str:
     return _json(detail)
 
 
+def _require_operator(tool: str) -> Optional[str]:
+    """Refuse writes from inside a kanban card.
+
+    This server is the default-profile operator surface, not a worker tool. If a
+    card ever gets it (HERMES_KANBAN_TASK set), writes must go through the
+    card's own kernel kanban tools instead. Reads stay allowed.
+    """
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        return _refuse(tool, {
+            "refused": ("this kanban MCP is the default-profile operator surface; "
+                        "refusing a write from inside a kanban card "
+                        "(HERMES_KANBAN_TASK is set) -- use the card's kanban_* tools"),
+            "tool": tool})
+    return None
+
+
 def _ts(value: Any) -> str:
     """Best-effort human timestamp for epoch (s or ms)/ISO values in the DBs."""
     if value is None:
@@ -330,7 +346,12 @@ def kanban_runs(task_id: str) -> str:
 
 @mcp.tool()
 def kanban_session_progress(task_id: str) -> str:
-    """Newest opencode session for a card: messages, todo snapshot, cumulative tokens."""
+    """Newest opencode session for a card: messages, todo, tokens/cost, and a
+    short transcript tail (recent assistant text + tool calls).
+
+    Answers "what is this worker doing / why is it stuck" without opening the
+    session DB by hand.
+    """
     if not re.fullmatch(r"t_[0-9a-f]+", task_id):
         return _json({"error": "malformed task_id (expected t_xxxxxxxx)"})
 
@@ -341,19 +362,20 @@ def kanban_session_progress(task_id: str) -> str:
         con = _ro_connect(db)
         try:
             session = con.execute(
-                "select id, title, time_created from session "
-                "order by time_created desc limit 1").fetchone()
+                "select id, title, time_created, tokens_input, tokens_output, "
+                "tokens_reasoning, tokens_cache_read, tokens_cache_write, cost "
+                "from session order by time_created desc limit 1").fetchone()
             if session is None:
                 return _json({"task_id": task_id,
                               "error": f"no opencode session for {task_id}"})
+            sid = session["id"]
             messages = con.execute(
-                "select count(*) as n from message where session_id = ?",
-                (session["id"],)).fetchone()["n"]
+                "select count(*) as n from message where session_id = ?", (sid,)).fetchone()["n"]
             todo_rows = con.execute(
                 "select data from part where session_id = ? "
                 "and json_extract(data,'$.type') = 'tool' "
-                "and lower(json_extract(data,'$.tool')) like '%todo%' "
-                "order by id desc", (session["id"],)).fetchall()
+                "and lower(json_extract(data,'$.tool')) like '%todo%' order by id desc",
+                (sid,)).fetchall()
             todo = None
             if todo_rows:
                 d = json.loads(todo_rows[0]["data"])
@@ -361,16 +383,52 @@ def kanban_session_progress(task_id: str) -> str:
                         "latest_state_input": d.get("state", {}).get("input")}
             step = con.execute(
                 "select data from part where session_id = ? "
-                "and json_extract(data,'$.type') = 'step-finish' "
-                "order by id desc limit 1", (session["id"],)).fetchone()
+                "and json_extract(data,'$.type') = 'step-finish' order by id desc limit 1",
+                (sid,)).fetchone()
             tokens = json.loads(step["data"]).get("tokens") if step else None
+            recent_text = []
+            for r in con.execute(
+                    "select p.data as pd, m.data as md from part p "
+                    "join message m on m.id = p.message_id "
+                    "where p.session_id = ? and json_extract(p.data,'$.type') = 'text' "
+                    "order by p.time_created desc limit 6", (sid,)).fetchall():
+                try:
+                    pd, md = json.loads(r["pd"]), json.loads(r["md"])
+                except (TypeError, ValueError):
+                    continue
+                text = (pd.get("text") or "").strip()
+                if text:
+                    recent_text.append({"role": md.get("role"), "text": text[:2000]})
+            recent_tools = []
+            for r in con.execute(
+                    "select data from part where session_id = ? "
+                    "and json_extract(data,'$.type') = 'tool' "
+                    "order by time_created desc limit 10", (sid,)).fetchall():
+                try:
+                    d = json.loads(r["data"])
+                except (TypeError, ValueError):
+                    continue
+                state = d.get("state") or {}
+                args = state.get("input") or {}
+                recent_tools.append({
+                    "tool": d.get("tool"), "status": state.get("status"),
+                    "command": (args.get("command") or args.get("filePath")
+                                or args.get("path") or args.get("query") or "")[:240]})
         finally:
             con.close()
-        return _json({"task_id": task_id, "session_id": session["id"],
+        return _json({"task_id": task_id, "session_id": sid,
                       "session_title": session["title"],
                       "session_created": _ts(session["time_created"]),
                       "message_count": messages, "todo_tool": todo,
-                      "tokens_latest_step_finish": tokens})
+                      "session_tokens": {
+                          "input": session["tokens_input"],
+                          "output": session["tokens_output"],
+                          "reasoning": session["tokens_reasoning"],
+                          "cache_read": session["tokens_cache_read"],
+                          "cache_write": session["tokens_cache_write"]},
+                      "session_cost": session["cost"],
+                      "tokens_latest_step_finish": tokens,
+                      "recent_text": recent_text, "recent_tools": recent_tools})
     except (sqlite3.Error, ValueError, json.JSONDecodeError) as exc:
         return _fail("kanban_session_progress", exc)
 
@@ -443,6 +501,154 @@ def kanban_query(shape: str, task_id: str = "", status: str = "",
         return _fail("kanban_query", exc)
     out = [{k: r[k] for k in r.keys()} for r in rows]
     return _json({"shape": shape, "count": len(out), "rows": out})
+
+
+@mcp.tool()
+def kanban_events_since(task_id: str, after_event_id: int = 0, limit: int = 50) -> str:
+    """Events for one card with ``id > after_event_id``, ascending.
+
+    A cursor for orchestrator watch loops: ``kanban_show`` only returns the last
+    50 events, so poll this with the previous ``next_after`` to follow a card
+    without re-reading the whole stream.
+    """
+    if not re.fullmatch(r"t_[0-9a-f]+", task_id):
+        return _refuse("kanban_events_since", {
+            "refused": "malformed task_id (expected t_xxxxxxxx)", "task_id": task_id})
+    try:
+        start = max(0, int(after_event_id))
+    except (TypeError, ValueError):
+        return _refuse("kanban_events_since", {
+            "refused": "after_event_id must be an integer", "task_id": task_id})
+    cap = _clamped_int(limit, 1, 500, 50)
+    try:
+        con = _ro_connect(_kanban_db())
+        try:
+            rows = con.execute(
+                "select id, run_id, kind, payload, created_at from task_events "
+                "where task_id = ? and id > ? order by id asc limit ?",
+                (task_id, start, cap)).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        return _fail("kanban_events_since", exc)
+    events = []
+    for r in rows:
+        try:
+            payload = json.loads(r["payload"] or "null")
+        except (TypeError, ValueError):
+            payload = r["payload"]
+        events.append({"event_id": r["id"], "run_id": r["run_id"], "kind": r["kind"],
+                       "payload": payload, "created_at": _ts(r["created_at"])})
+    return _json({"task_id": task_id, "after_event_id": start, "count": len(events),
+                  "next_after": events[-1]["event_id"] if events else start,
+                  "events": events})
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (ProcessLookupError, PermissionError, ValueError, OverflowError, OSError):
+        return False
+
+
+def _diag_stale_claims(con, now: int) -> list:
+    rows = con.execute(
+        "select id, assignee, claim_lock, claim_expires, worker_pid from tasks "
+        "where status = 'running' and claim_expires is not null and claim_expires < ? "
+        "order by claim_expires", (now,)).fetchall()
+    return [{"task_id": r["id"], "assignee": r["assignee"],
+             "claim_lock": r["claim_lock"], "worker_pid": r["worker_pid"],
+             "worker_alive": bool(r["worker_pid"]) and _pid_alive(r["worker_pid"]),
+             "expired_minutes": round((now - int(r["claim_expires"])) / 60.0, 1)}
+            for r in rows]
+
+
+def _diag_dead_running(con, now: int) -> list:
+    out = []
+    for r in con.execute(
+            "select id, assignee, worker_pid, claim_lock, last_heartbeat_at "
+            "from tasks where status = 'running'").fetchall():
+        if r["worker_pid"] and _pid_alive(r["worker_pid"]):
+            continue
+        hb = r["last_heartbeat_at"]
+        out.append({"task_id": r["id"], "assignee": r["assignee"],
+                    "worker_pid": r["worker_pid"], "claim_lock": r["claim_lock"],
+                    "heartbeat_age_minutes": (round((now - int(hb)) / 60.0, 1)
+                                              if hb is not None else None)})
+    return out
+
+
+def _diag_blocked(con) -> list:
+    rows = con.execute(
+        "select id, title, status, block_kind, block_recurrences, consecutive_failures, "
+        "last_failure_error from tasks "
+        "where status = 'triage' or (status = 'blocked' and coalesce(block_recurrences, 0) >= 2) "
+        "order by id").fetchall()
+    return [{"task_id": r["id"], "title": (r["title"] or "")[:80], "status": r["status"],
+             "block_kind": r["block_kind"], "recurrences": r["block_recurrences"],
+             "consecutive_failures": r["consecutive_failures"],
+             "last_failure_error": (r["last_failure_error"] or "")[:160]}
+            for r in rows]
+
+
+def _diag_leftover_scopes(con) -> list:
+    """Ended runs whose ``hermes-worker-*.scope`` still has live members.
+
+    Those members are the detached ``setsid``/``nohup`` batteries that outlived
+    the worker (defect 2) — the scope (and compute) should have been stopped.
+    POSIX/systemd only; empty elsewhere.
+    """
+    if os.name != "posix":
+        return []
+    root = Path("/sys/fs/cgroup/user.slice")
+    if not root.is_dir():
+        return []
+    pattern = re.compile(r"hermes-worker-kanban-(t_[0-9a-f]+)-run-(\d+)\.scope$")
+    out = []
+    for scope in root.rglob("hermes-worker-*.scope"):
+        match = pattern.match(scope.name)
+        if match is None:
+            continue
+        task_id, run_id = match.group(1), int(match.group(2))
+        run = con.execute("select ended_at from task_runs where id = ?", (run_id,)).fetchone()
+        if run is not None and run["ended_at"] is None:
+            continue  # run still open: an active worker scope, not a leftover
+        try:
+            procs = [int(x) for x in (scope / "cgroup.procs").read_text().split()]
+        except (OSError, ValueError):
+            procs = []
+        if procs:
+            out.append({"unit": scope.name, "task_id": task_id, "run_id": run_id,
+                        "pids": procs})
+    return out
+
+
+@mcp.tool()
+def kanban_diagnostics() -> str:
+    """Board-safety sweep: stale claims, dead-but-running, blocked loops, and
+    leftover ``hermes-worker-*`` scopes with live detached compute.
+
+    Mirrors ``hermes kanban diagnostics`` plus the host-side scope check the
+    kernel CLI cannot see.
+    """
+    now = int(time.time())
+    try:
+        con = _ro_connect(_kanban_db())
+        try:
+            stale = _diag_stale_claims(con, now)
+            dead = _diag_dead_running(con, now)
+            blocked = _diag_blocked(con)
+            scopes = _diag_leftover_scopes(con)
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        return _fail("kanban_diagnostics", exc)
+    return _json({
+        "stale_claims": stale, "dead_running": dead, "blocked_loops": blocked,
+        "leftover_scopes": scopes,
+        "counts": {"stale_claims": len(stale), "dead_running": len(dead),
+                   "blocked_loops": len(blocked), "leftover_scopes": len(scopes)}})
 
 
 def _clamped_int(value: Any, lo: int, hi: int, default: int) -> int:
@@ -898,6 +1104,51 @@ def _write_transition(con, task_id, old_status, new_status, effective_status,
     return {"run_closed": run_closed, "completed_at": after["completed_at"]}
 
 
+def _reclaim_in_txn(con, task_id: str, reason: str, now: int):
+    """Release a running/leaked claim inside the caller's txn (kernel reclaim_task).
+
+    Returns ``(refusal_detail, state)``; ``state`` carries the pre-reclaim worker
+    identity and the closed run id so the caller can signal the worker + stop the
+    scope after commit.
+    """
+    row = con.execute(
+        "select status, claim_lock, worker_pid, worker_started_at, current_run_id "
+        "from tasks where id = ?", (task_id,)).fetchone()
+    if row is None:
+        return {"refused": "no task matches the predicate", "task_id": task_id}, None
+    if row["status"] != "running" and row["claim_lock"] is None:
+        return {"refused": "task is not running and holds no claim -- nothing to reclaim",
+                "task_id": task_id, "current_status": row["status"]}, None
+    prev_lock = row["claim_lock"]
+    retry_status = _retry_status_for_run(con, task_id, row["current_run_id"])
+    open_run = con.execute(
+        "select id from task_runs where task_id = ? and ended_at is null "
+        "order by id desc limit 1", (task_id,)).fetchone()
+    run_closed = open_run["id"] if open_run is not None else None
+    cur = con.execute(
+        "update tasks set status = ?, claim_lock = NULL, claim_expires = NULL, "
+        "worker_pid = NULL, worker_started_at = NULL, current_run_id = NULL, "
+        "consecutive_failures = 0, last_failure_error = NULL "
+        "where id = ? and status in ('running', 'ready', 'blocked') and claim_lock is ?",
+        (retry_status, task_id, prev_lock))
+    if cur.rowcount != 1:
+        return {"refused": "reclaim raced another writer (claim/status changed)",
+                "task_id": task_id}, None
+    if run_closed is not None:
+        con.execute(
+            "update task_runs set status = 'reclaimed', outcome = 'reclaimed', "
+            "summary = ?, ended_at = ? where id = ? and ended_at is null",
+            (f"task reclaimed via mcp: {reason or 'operator reclaim'}", now, run_closed))
+    _insert_event(con, task_id, "reclaimed",
+                  {"reason": reason or None, "prev_lock": prev_lock,
+                   "retry_status": retry_status, "actor": "mcp"}, now, run_id=run_closed)
+    return None, {
+        "prev_pid": row["worker_pid"], "prev_lock": prev_lock,
+        "prev_started": row["worker_started_at"],
+        "run_closed": run_closed, "retry_status": retry_status,
+    }
+
+
 @mcp.tool()
 def kanban_update_status(task_id: str, new_status: str, result: str = "",
                          reason: str = "", dry_run: bool = False,
@@ -925,6 +1176,9 @@ def kanban_update_status(task_id: str, new_status: str, result: str = "",
     workspace on archive. completed_at is type-checked to be a unix INT before
     commit. dry_run=True reports the plan without writing.
     """
+    guard = _require_operator("kanban_update_status")
+    if guard is not None:
+        return guard
     if not re.fullmatch(r"t_[0-9a-f]+", task_id):
         return _refuse("kanban_update_status", {
             "refused": "malformed task_id (expected t_xxxxxxxx)", "task_id": task_id})
@@ -1017,6 +1271,191 @@ def kanban_update_status(task_id: str, new_status: str, result: str = "",
                   "scope_stopped": scope_stopped,
                   "children_promoted": children_promoted,
                   "workspace_reaped": workspace_reaped})
+
+
+@mcp.tool()
+def kanban_reclaim(task_id: str, reason: str = "", dry_run: bool = False) -> str:
+    """Operator reclaim of a running / leaked claim (mirror of `kanban reclaim`).
+
+    Stops the host-local worker and the run's transient scope, closes the active
+    run as ``reclaimed``, restores ``ready`` (or ``review`` for a reviewer run),
+    and resets the failure budget so the dispatcher re-spawns cleanly.
+    """
+    guard = _require_operator("kanban_reclaim")
+    if guard is not None:
+        return guard
+    if not re.fullmatch(r"t_[0-9a-f]+", task_id):
+        return _refuse("kanban_reclaim", {
+            "refused": "malformed task_id (expected t_xxxxxxxx)", "task_id": task_id})
+    now = int(time.time())
+    con = _rw_connect(_kanban_db())
+    state = None
+    try:
+        con.execute("begin immediate")
+        pre = _preflight_rows(con, "id = ?", (task_id,))
+        if not pre:
+            return _refuse("kanban_reclaim", {
+                "refused": "no task matches the predicate", "matched_rows": 0})
+        if len(pre) != 1:
+            return _refuse("kanban_reclaim", {
+                "refused": "affected-row preflight matched more than one row",
+                "matched_rows": len(pre), "matched_ids": [r["id"] for r in pre]})
+        row = con.execute(
+            "select status, claim_lock, worker_pid, current_run_id from tasks where id = ?",
+            (task_id,)).fetchone()
+        if dry_run:
+            con.rollback()
+            return _json({"task_id": task_id, "current_status": row["status"],
+                          "claim_lock": row["claim_lock"],
+                          "retry_status": _retry_status_for_run(con, task_id, row["current_run_id"]),
+                          "dry_run": True})
+        refusal, state = _reclaim_in_txn(con, task_id, reason, now)
+        if refusal is not None:
+            return _refuse("kanban_reclaim", refusal)
+        con.commit()
+    except sqlite3.Error as exc:
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        return _fail("kanban_reclaim", exc)
+    finally:
+        con.close()
+
+    if state is None:  # unreachable: a refusal returns inside the txn
+        return _json({"task_id": task_id, "written": False,
+                      "refused": "reclaim produced no state"})
+    signalled = _signal_worker(int(state["prev_pid"]), state["prev_lock"] or "",
+                               state["prev_started"]) if state["prev_pid"] else False
+    scope_stopped = _stop_scope(task_id, state["run_closed"])
+    return _json({"task_id": task_id, "written": True,
+                  "retry_status": state["retry_status"],
+                  "run_closed": state["run_closed"],
+                  "worker_signalled": signalled, "scope_stopped": scope_stopped})
+
+
+@mcp.tool()
+def kanban_assign(task_id: str, assignee: str = "", reclaim: bool = False) -> str:
+    """Assign or clear a card's assignee (mirror of `kanban assign`).
+
+    A live-claimed ``running`` card refuses unless ``reclaim=True`` (which stops
+    the old worker/scope first). Empty ``assignee`` unassigns.
+    """
+    guard = _require_operator("kanban_assign")
+    if guard is not None:
+        return guard
+    if not re.fullmatch(r"t_[0-9a-f]+", task_id):
+        return _refuse("kanban_assign", {
+            "refused": "malformed task_id (expected t_xxxxxxxx)", "task_id": task_id})
+    new_assignee = (assignee or "").strip() or None
+    if new_assignee and len(new_assignee) > 120:
+        return _refuse("kanban_assign", {"refused": "assignee is too long"})
+    now = int(time.time())
+    con = _rw_connect(_kanban_db())
+    state = None
+    try:
+        con.execute("begin immediate")
+        pre = _preflight_rows(con, "id = ?", (task_id,))
+        if len(pre) != 1:
+            return _refuse("kanban_assign", {
+                "refused": "no task matches the predicate", "matched_rows": len(pre)})
+        row = con.execute(
+            "select status, claim_lock, worker_pid from tasks where id = ?",
+            (task_id,)).fetchone()
+        if reclaim:
+            refusal, state = _reclaim_in_txn(con, task_id, "assign via mcp", now)
+            if refusal is not None:
+                return _refuse("kanban_assign", refusal)
+        elif row["status"] == "running" and _claim_is_live(row):
+            return _refuse("kanban_assign", {
+                "refused": ("task is under a LIVE worker claim -- pass reclaim=True to "
+                            "stop it first, or wait for it"),
+                "task_id": task_id, "claim_lock": row["claim_lock"],
+                "worker_pid": row["worker_pid"]})
+        cur = con.execute("update tasks set assignee = ? where id = ?",
+                          (new_assignee, task_id))
+        if cur.rowcount != 1:
+            con.rollback()
+            return _refuse("kanban_assign", {"refused": "UPDATE rowcount != 1"})
+        _insert_event(con, task_id, "assigned",
+                      {"assignee": new_assignee, "actor": "mcp", "reclaimed": bool(reclaim)}, now)
+        con.commit()
+    except sqlite3.Error as exc:
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        return _fail("kanban_assign", exc)
+    finally:
+        con.close()
+
+    signalled = scope_stopped = False
+    if state is not None:
+        if state["prev_pid"]:
+            signalled = _signal_worker(int(state["prev_pid"]), state["prev_lock"] or "",
+                                       state["prev_started"])
+        scope_stopped = _stop_scope(task_id, state["run_closed"])
+    return _json({"task_id": task_id, "assignee": new_assignee, "written": True,
+                  "reclaimed": bool(reclaim), "worker_signalled": signalled,
+                  "scope_stopped": scope_stopped})
+
+
+@mcp.tool()
+def kanban_edit(task_id: str, title: Optional[str] = None, body: Optional[str] = None,
+                priority: Optional[int] = None) -> str:
+    """Edit a card's title, body, or priority (mirror of `kanban edit`).
+
+    Status/triage changes go through ``kanban_update_status``; this touches only
+    editable fields.
+    """
+    guard = _require_operator("kanban_edit")
+    if guard is not None:
+        return guard
+    if not re.fullmatch(r"t_[0-9a-f]+", task_id):
+        return _refuse("kanban_edit", {
+            "refused": "malformed task_id (expected t_xxxxxxxx)", "task_id": task_id})
+    if title is None and body is None and priority is None:
+        return _refuse("kanban_edit", {
+            "refused": "nothing to edit: pass title, body, and/or priority", "task_id": task_id})
+    sets, vals, fields = [], [], []
+    if title is not None:
+        title = title.strip()
+        if not title:
+            return _refuse("kanban_edit", {"refused": "title cannot be empty", "task_id": task_id})
+        sets.append("title = ?"); vals.append(title); fields.append("title")
+    if body is not None:
+        sets.append("body = ?"); vals.append(body); fields.append("body")
+    if priority is not None:
+        try:
+            prio = int(priority)
+        except (TypeError, ValueError):
+            return _refuse("kanban_edit", {"refused": "priority must be an integer", "task_id": task_id})
+        sets.append("priority = ?"); vals.append(prio); fields.append("priority")
+    now = int(time.time())
+    con = _rw_connect(_kanban_db())
+    try:
+        con.execute("begin immediate")
+        pre = _preflight_rows(con, "id = ?", (task_id,))
+        if len(pre) != 1:
+            return _refuse("kanban_edit", {
+                "refused": "no task matches the predicate", "matched_rows": len(pre)})
+        cur = con.execute(
+            f"update tasks set {', '.join(sets)} where id = ?", (*vals, task_id))
+        if cur.rowcount != 1:
+            con.rollback()
+            return _refuse("kanban_edit", {"refused": "UPDATE rowcount != 1", "task_id": task_id})
+        _insert_event(con, task_id, "edited", {"fields": fields, "actor": "mcp"}, now)
+        con.commit()
+    except sqlite3.Error as exc:
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        return _fail("kanban_edit", exc)
+    finally:
+        con.close()
+    return _json({"task_id": task_id, "written": True, "updated_fields": fields})
+
 
 if __name__ == "__main__":
     _log("serving kanban tools (reads + guarded writes) on stdio")
