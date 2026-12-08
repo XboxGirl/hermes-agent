@@ -10,6 +10,7 @@ already; these transitions did not.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -127,3 +128,37 @@ def test_request_review_running_task_force_terminates_operator_taken_worker(kanb
         assert signalled and signalled[0][0] == 54321
         assert _termination_event(conn, t, "review_worker_termination")["prev_pid"] == 54321
         assert kb.get_task(conn, t).status == "review"
+
+
+def _operator_status_event(conn, task_id, status):
+    with kb.write_txn(conn):
+        conn.execute(
+            "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+            "VALUES (?, NULL, 'status', ?, ?)",
+            (task_id, json.dumps({"from": "running", "status": status, "actor": "mcp"}),
+             int(time.time())))
+
+
+def test_operator_status_block_is_sticky(kanban_home):
+    """An MCP/dashboard ``status``->blocked row must park the card, not let
+    recompute_ready promote it back to ready in the same tick (2026-12-08)."""
+    with kbc.connect() as conn:
+        t = kb.create_task(conn, title="x")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (t,))
+        _operator_status_event(conn, t, "blocked")
+        assert kb._has_sticky_block(conn, t) is True
+        assert kb.recompute_ready(conn) == 0
+        assert kb.get_task(conn, t).status == "blocked"
+
+
+def test_operator_status_ready_clears_stickiness(kanban_home):
+    with kbc.connect() as conn:
+        t = kb.create_task(conn, title="x")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (t,))
+        _operator_status_event(conn, t, "blocked")
+        _operator_status_event(conn, t, "ready")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (t,))
+        assert kb._has_sticky_block(conn, t) is False

@@ -22,6 +22,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import socket
 import sqlite3
 import sys
 import time
@@ -53,7 +54,13 @@ CREATE TABLE tasks (
     started_at INTEGER, completed_at INTEGER, result TEXT,
     current_run_id INTEGER, claim_lock TEXT, claim_expires INTEGER,
     worker_pid INTEGER, worker_started_at INTEGER,
-    workspace_kind TEXT, workspace_path TEXT, branch_name TEXT, tenant TEXT
+    workspace_kind TEXT, workspace_path TEXT, branch_name TEXT, tenant TEXT,
+    consecutive_failures INTEGER DEFAULT 0, last_failure_error TEXT,
+    block_kind TEXT, block_recurrences INTEGER DEFAULT 0, max_retries INTEGER
+);
+CREATE TABLE task_links (
+    parent_id TEXT NOT NULL, child_id TEXT NOT NULL,
+    PRIMARY KEY (parent_id, child_id)
 );
 CREATE TABLE task_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,
@@ -89,7 +96,8 @@ def board(tmp_path):
 @pytest.fixture()
 def srv(board, monkeypatch):
     mod = _import_server_module(board.parent)
-    monkeypatch.setattr(mod, "KANBAN_DB", str(board))
+    # Paths are resolved at call time (HX005); override the resolver.
+    monkeypatch.setattr(mod, "_kanban_db", lambda: str(board))
     return mod
 
 
@@ -273,7 +281,7 @@ def test_text_completed_at_rejected_by_postwrite_check(srv, board, monkeypatch):
 def _seed_live_claim(board, task_id="t_00000001", pid=999999):
     con = sqlite3.connect(board)
     con.execute("update tasks set status='running', claim_lock=?, worker_pid=?, "
-                "current_run_id=42 where id=?", (f"{os.uname().nodename}:1234", pid, task_id))
+                "current_run_id=42 where id=?", (f"{socket.gethostname()}:1234", pid, task_id))
     con.execute("insert into task_runs (id, task_id, profile, status, started_at) "
                 "values (42, ?, 'opencode', 'running', ?)", (task_id, int(time.time())))
     con.commit()
@@ -331,15 +339,19 @@ def test_non_running_transition_keeps_run_bookkeeping(srv, board):
 # -- audit event ---------------------------------------------------------------
 
 def test_audit_event_row_written(srv, board):
+    """A completion writes the kernel's canonical 'completed' event (with the
+    mcp audit fields), not the generic status row, so the notifier wakes once."""
     out = json.loads(srv.kanban_update_status("t_00000001", "done", reason="unit test"))
     assert out.get("written") is True
     events = _rows(board, "select kind, payload, created_at from task_events "
-                          "where task_id='t_00000001' and kind='status'")
+                          "where task_id='t_00000001' and kind='completed'")
     assert len(events) == 1
     payload = json.loads(events[0]["payload"])
     assert payload["from"] == "running" and payload["status"] == "done"
     assert payload["actor"] == "mcp" and payload["reason"] == "unit test"
     assert isinstance(events[0]["created_at"], int)
+    assert _rows(board, "select id from task_events "
+                        "where task_id='t_00000001' and kind='status'") == []
 
 
 def test_refused_transition_writes_no_event(srv, board):
@@ -392,3 +404,136 @@ def test_query_missing_required_param_refused(srv):
 def test_malformed_task_id_refused(srv):
     out = json.loads(srv.kanban_update_status("not-an-id; drop table tasks", "done"))
     assert out["refused"] == "malformed task_id (expected t_xxxxxxxx)"
+
+
+# -- kernel-semantics parity (2026-12-08 lane/runtime defect sweep) -----------
+
+def _kernel_sticky(board, task_id):
+    from hermes_cli import kanban_db as kb
+    con = sqlite3.connect(board)
+    con.row_factory = sqlite3.Row
+    try:
+        return kb._has_sticky_block(con, task_id)
+    finally:
+        con.close()
+
+
+def test_block_emits_canonical_event_and_is_sticky(srv, board):
+    """MCP block must (a) emit the kernel's 'blocked' event and (b) make
+    ``_has_sticky_block`` see it — otherwise recompute_ready promotes it back."""
+    out = json.loads(srv.kanban_update_status("t_00000002", "blocked", reason="operator stop"))
+    assert out.get("written") is True
+    kinds = [r["kind"] for r in _rows(
+        board, "select kind from task_events where task_id='t_00000002' order by id")]
+    assert "blocked" in kinds and "status" not in kinds
+    assert _kernel_sticky(board, "t_00000002") is True
+
+
+def test_block_then_ready_is_not_sticky(srv, board):
+    srv.kanban_update_status("t_00000002", "blocked", reason="park")
+    out = json.loads(srv.kanban_update_status("t_00000002", "ready", reason="resume"))
+    assert out.get("written") is True
+    assert _kernel_sticky(board, "t_00000002") is False
+
+
+def test_ready_refuses_while_parent_is_open(srv, board):
+    con = sqlite3.connect(board)
+    con.execute("update tasks set status='todo' where id='t_00000002'")
+    con.execute("insert into task_links (parent_id, child_id) values ('t_00000003', 't_00000002')")
+    con.commit()
+    con.close()
+    out = json.loads(srv.kanban_update_status("t_00000002", "ready"))
+    assert out["refused"].startswith("cannot move to 'ready'")
+    assert out["open_parents"][0]["id"] == "t_00000003"
+    assert _rows(board, "select status from tasks where id='t_00000002'")[0]["status"] == "todo"
+
+
+def test_done_refuses_while_parent_is_open(srv, board):
+    con = sqlite3.connect(board)
+    con.execute("insert into task_links (parent_id, child_id) values ('t_00000003', 't_00000002')")
+    con.commit()
+    con.close()
+    out = json.loads(srv.kanban_update_status("t_00000002", "done", result="premature"))
+    assert out["refused"].startswith("cannot move to 'done'")
+    assert _rows(board, "select status from tasks where id='t_00000002'")[0]["status"] == "ready"
+
+
+def test_done_clears_block_and_failure_bookkeeping(srv, board):
+    con = sqlite3.connect(board)
+    con.execute(
+        "update tasks set status='blocked', block_kind='needs_input', block_recurrences=2, "
+        "consecutive_failures=5, last_failure_error='boom' where id='t_00000002'")
+    con.commit()
+    con.close()
+    out = json.loads(srv.kanban_update_status("t_00000002", "done", result="landed"))
+    assert out.get("written") is True
+    row = _rows(board, "select status, block_kind, block_recurrences, consecutive_failures, "
+                       "last_failure_error from tasks where id='t_00000002'")[0]
+    assert row["status"] == "done"
+    assert row["block_kind"] is None and row["block_recurrences"] == 0
+    assert row["consecutive_failures"] == 0 and row["last_failure_error"] is None
+
+
+def test_running_to_ready_resumes_reviewer_run(srv, board):
+    con = sqlite3.connect(board)
+    con.execute("update tasks set status='running', current_run_id=42 where id='t_00000001'")
+    con.execute(
+        "insert into task_events (task_id, run_id, kind, payload, created_at) "
+        "values ('t_00000001', 42, 'claimed', ?, ?)",
+        (json.dumps({"source_status": "review"}), int(time.time())))
+    con.commit()
+    con.close()
+    out = json.loads(srv.kanban_update_status("t_00000001", "ready"))
+    assert out.get("written") is True and out["effective_status"] == "review"
+    assert _rows(board, "select status from tasks where id='t_00000001'")[0]["status"] == "review"
+
+
+def test_force_stop_signals_host_local_worker(srv, board, monkeypatch):
+    _seed_live_claim(board)
+    monkeypatch.setattr(srv.os, "kill", lambda p, s: None)
+    calls = []
+    monkeypatch.setattr(
+        srv, "_signal_worker",
+        lambda pid, lock, started_at=None: calls.append((int(pid), lock)) or True)
+    out = json.loads(srv.kanban_update_status(
+        "t_00000001", "blocked", force=True, reason="worker wedged"))
+    assert out.get("written") is True and out["worker_signalled"] is True
+    assert calls and calls[0][0] == 999999
+
+
+def test_done_emits_completed_event(srv, board):
+    srv.kanban_update_status("t_00000001", "done", result="ok")
+    kinds = [r["kind"] for r in _rows(
+        board, "select kind from task_events where task_id='t_00000001' order by id")]
+    assert "completed" in kinds
+
+
+def test_archive_reaps_managed_scratch_workspace(srv, board):
+    ws = Path(srv._scratch_root()) / "ws_t_00000002"
+    ws.mkdir(parents=True)
+    con = sqlite3.connect(board)
+    con.execute("update tasks set workspace_kind='scratch', workspace_path=? where id='t_00000002'",
+                (str(ws),))
+    con.commit()
+    con.close()
+    out = json.loads(srv.kanban_update_status("t_00000002", "archived", reason="retire"))
+    assert out.get("written") is True and out["workspace_reaped"] is True
+    assert not ws.exists()
+
+
+def test_archive_preserves_opencode_task_dir(srv, board):
+    ws = Path(srv._opencode_dir()) / "t_00000002" / "wt"
+    ws.mkdir(parents=True)
+    con = sqlite3.connect(board)
+    con.execute("update tasks set workspace_kind='scratch', workspace_path=? where id='t_00000002'",
+                (str(ws),))
+    con.commit()
+    con.close()
+    out = json.loads(srv.kanban_update_status("t_00000002", "archived", reason="retire"))
+    assert out.get("written") is True and out["workspace_reaped"] is False
+    assert ws.exists()
+
+
+def test_bad_limit_is_clamped_not_raised(srv):
+    out = json.loads(srv.kanban_comments("t_00000001", limit="not-an-int"))
+    assert isinstance(out, list)

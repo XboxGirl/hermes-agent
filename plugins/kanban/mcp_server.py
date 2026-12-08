@@ -25,8 +25,17 @@ sqlite UPDATE without a WHERE clause hit all 2,053 tasks):
   transaction before commit.
 - done transitions refuse an empty result string unless the caller passes an
   explicit override flag plus a reason.
-- Every accepted write appends a task_events row (kind='status',
-  actor='mcp', before/after status) so damage is reconstructable.
+- Every accepted write appends exactly one task_events row: the kernel's
+  canonical kind for the transition (``blocked`` / ``unblocked`` /
+  ``completed`` / ``review_requested``), or ``status`` for a plain move
+  (ready/todo/scheduled/triage). Payload carries actor='mcp' and before/after
+  status, so the audit trail, the sticky-block guard, and the event-based
+  notifier all observe it exactly as they would a kernel write.
+- ``ready``/``done``/``review`` require every direct parent to be done/archived
+  (kernel dependency gate); ``done`` clears block/failure counters.
+- Leaving ``running`` SIGTERMs the host-local worker after commit (the worker's
+  own handler group-kills its ``opencode acp`` child); archive reaps a managed
+  scratch workspace and terminal transitions promote freed children.
 
 Rules carried over from the read-only era: sqlite handles use mode=ro URIs for
 reads (the write tool opens a separate short-lived handle inside its own
@@ -40,17 +49,42 @@ from __future__ import annotations
 import json
 import re
 import os
+import shutil
+import signal
+import socket
 import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 from mcp.server.mcpserver import MCPServer  # mcp 2.x: FastMCP -> MCPServer
 
-KANBAN_DB = "/home/hermes/.hermes/kanban.db"
-OPENCODE_DIR = "/home/hermes/.hermes/opencode-data"
-CRON_JOBS = "/home/hermes/.hermes/cron/jobs.json"
+DEFAULT_FAILURE_LIMIT = 2
+MAX_SUMMARY_CHARS = 4000
+MAX_RESULT_CHARS = 20000
+
+
+def _hermes_home() -> str:
+    """Resolve the home at call time (never capture HERMES_HOME at import)."""
+    return os.environ.get("HERMES_HOME") or "/home/hermes/.hermes"
+
+
+def _kanban_db() -> str:
+    return os.path.join(_hermes_home(), "kanban.db")
+
+
+def _opencode_dir() -> str:
+    return os.path.join(_hermes_home(), "opencode-data")
+
+
+def _cron_jobs() -> str:
+    return os.path.join(_hermes_home(), "cron", "jobs.json")
+
+
+def _scratch_root() -> str:
+    return os.path.join(_hermes_home(), "kanban", "workspaces")
 OPEN_STATUSES = ("running", "ready", "todo", "blocked", "triage", "review")
 
 # Manual move matrix -- byte-mirror of hermes_cli.kanban_workflow's
@@ -171,20 +205,42 @@ def _age_minutes(value: Any) -> float | None:
 
 
 def _live_opencode_process(task_id: str) -> bool:
-    """True if an `opencode ...` process mentions this task. Pure /proc scan
-    (pgrep -f would match the shell that spawned this server: false positive)."""
+    """True if an `opencode ...` process is serving this task.
+
+    The ACP child's argv is only ``opencode acp`` — the task id rides its cwd
+    (``<opencode-data>/<task_id>/wt``) and env (``HERMES_KANBAN_TASK``), so
+    matching argv text alone was a false negative for every real worker. Match
+    the task dir cwd, exact argv token, or env too.
+    """
     my_pid = str(os.getpid())
+    task_root = os.path.join(_opencode_dir(), task_id)
+    marker = task_id.encode()
     for pid_dir in os.listdir("/proc"):
         if not pid_dir.isdigit() or pid_dir == my_pid:
             continue
         try:
             with open(f"/proc/{pid_dir}/cmdline", "rb") as fh:
-                args = fh.read().split(b"\0")
+                args = [a for a in fh.read().split(b"\0") if a]
         except OSError:
             continue
-        argv = [a.decode("utf-8", "replace") for a in args if a]
+        argv = [a.decode("utf-8", "replace") for a in args]
         exe = os.path.basename(argv[0]) if argv else ""
-        if exe.startswith("opencode") and task_id in " ".join(argv):
+        if not exe.startswith("opencode"):
+            continue
+        try:
+            cwd = os.readlink(f"/proc/{pid_dir}/cwd")
+        except OSError:
+            cwd = ""
+        if cwd == task_root or cwd.startswith(task_root + os.sep):
+            return True
+        if marker in args:
+            return True
+        try:
+            with open(f"/proc/{pid_dir}/environ", "rb") as fh:
+                env = fh.read()
+        except OSError:
+            continue
+        if b"HERMES_KANBAN_TASK=" + marker in env:
             return True
     return False
 
@@ -193,7 +249,7 @@ def _live_opencode_process(task_id: str) -> bool:
 def kanban_board_summary() -> str:
     """Status counts, open cards, and active task runs (ages in minutes)."""
     try:
-        con = _ro_connect(KANBAN_DB)
+        con = _ro_connect(_kanban_db())
         try:
             counts = {row["status"]: row["n"] for row in con.execute(
                 "select status, count(*) as n from tasks group by status")}
@@ -225,14 +281,14 @@ def kanban_comments(task_id: str, limit: int = 5,
                     comment_id: Optional[int] = None) -> str:
     """Newest `limit` comments for a task, or one exact comment via comment_id."""
     try:
-        con = _ro_connect(KANBAN_DB)
+        con = _ro_connect(_kanban_db())
         try:
             if comment_id is not None:
                 rows = con.execute(
                     "select id, task_id, author, body, created_at from task_comments "
                     "where id = ? and task_id = ?", (comment_id, task_id)).fetchall()
             else:
-                cap = max(1, min(int(limit), 50))
+                cap = _clamped_int(limit, 1, 50, 5)
                 rows = con.execute(
                     "select id, task_id, author, body, created_at from task_comments "
                     "where task_id = ? order by created_at desc, id desc limit ?",
@@ -251,7 +307,7 @@ def kanban_comments(task_id: str, limit: int = 5,
 def kanban_runs(task_id: str) -> str:
     """All task_runs for a card, with run age and live opencode process check."""
     try:
-        con = _ro_connect(KANBAN_DB)
+        con = _ro_connect(_kanban_db())
         try:
             rows = con.execute(
                 "select id, profile, step_key, status, started_at, ended_at, outcome, "
@@ -277,7 +333,7 @@ def kanban_session_progress(task_id: str) -> str:
     if not re.fullmatch(r"t_[0-9a-f]+", task_id):
         return _json({"error": "malformed task_id (expected t_xxxxxxxx)"})
 
-    db = os.path.join(OPENCODE_DIR, task_id, "opencode.db")
+    db = os.path.join(_opencode_dir(), task_id, "opencode.db")
     if not os.path.exists(db):
         return _json({"task_id": task_id, "error": f"no opencode session for {task_id}"})
     try:
@@ -321,10 +377,10 @@ def kanban_session_progress(task_id: str) -> str:
 @mcp.tool()
 def kanban_cron_list() -> str:
     """Read-only mirror of the cron jobs: schedule, liveness, last status."""
-    if not os.path.exists(CRON_JOBS):
-        return _json({"error": f"no cron jobs file at {CRON_JOBS}"})
+    if not os.path.exists(_cron_jobs()):
+        return _json({"error": f"no cron jobs file at {_cron_jobs()}"})
     try:
-        with open(CRON_JOBS, encoding="utf-8") as fh:
+        with open(_cron_jobs(), encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, json.JSONDecodeError) as exc:
         return _fail("kanban_cron_list", exc)
@@ -359,9 +415,9 @@ def kanban_query(shape: str, task_id: str = "", status: str = "",
         return _refuse("kanban_query", {
             "refused": f"shape {shape} requires parameter(s): {', '.join(missing)}",
             "allowed_shapes": sorted(_QUERY_SHAPES)})
-    cap = max(1, min(int(limit), 500))
+    cap = _clamped_int(limit, 1, 500, 50)
     try:
-        con = _ro_connect(KANBAN_DB)
+        con = _ro_connect(_kanban_db())
         try:
             if shape == "board_counts":
                 rows = con.execute(spec["sql"]).fetchall()
@@ -386,6 +442,203 @@ def kanban_query(shape: str, task_id: str = "", status: str = "",
         return _fail("kanban_query", exc)
     out = [{k: r[k] for k in r.keys()} for r in rows]
     return _json({"shape": shape, "count": len(out), "rows": out})
+
+
+def _clamped_int(value: Any, lo: int, hi: int, default: int) -> int:
+    """``int(value)`` clamped to ``[lo, hi]``; ``default`` on a bad type."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(n, hi))
+
+
+def _hostname() -> str:
+    try:
+        return socket.gethostname() or "unknown"
+    except OSError:
+        return "unknown"
+
+
+def _pid_start_ticks(pid: int) -> Optional[int]:
+    """Field 22 of /proc/<pid>/stat (start time, clock ticks since boot)."""
+    try:
+        with open(f"/proc/{int(pid)}/stat", "rb") as fh:
+            data = fh.read().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return None
+    fields = data.rsplit(")", 1)[-1].split()
+    if len(fields) < 20:
+        return None
+    try:
+        return int(fields[19])
+    except (TypeError, ValueError):
+        return None
+
+
+def _fingerprint_start_ticks(value: Any) -> Optional[int]:
+    """Start-ticks half of the kernel spawn fingerprint ``<boot>|<ticks>``."""
+    if value is None:
+        return None
+    text = str(value)
+    if text == "unverified":
+        return None
+    try:
+        return int(text.rsplit("|", 1)[-1])
+    except (TypeError, ValueError):
+        return None
+
+
+def _open_parents(con: sqlite3.Connection, task_id: str) -> list:
+    """Direct parents not done/archived (kernel's dependency gate)."""
+    return con.execute(
+        "select p.id, p.status from task_links l join tasks p on p.id = l.parent_id "
+        "where l.child_id = ? and p.status not in ('done', 'archived') order by p.id",
+        (task_id,)).fetchall()
+
+
+def _retry_status_for_run(con: sqlite3.Connection, task_id: str, run_id) -> str:
+    """``review`` when the run's ``claimed`` event carried ``source_status=review``."""
+    if run_id is None:
+        return "ready"
+    row = con.execute(
+        "select payload from task_events where task_id = ? and kind = 'claimed' "
+        "and run_id = ? order by id desc limit 1", (task_id, int(run_id))).fetchone()
+    if not row:
+        return "ready"
+    try:
+        payload = json.loads(row["payload"] or "{}")
+    except (TypeError, ValueError):
+        payload = {}
+    return "review" if isinstance(payload, dict) and payload.get("source_status") == "review" else "ready"
+
+
+def _sticky_block(con: sqlite3.Connection, task_id: str) -> bool:
+    """Newest block-ish event parks the card (mirror of kernel _has_sticky_block)."""
+    row = con.execute(
+        "select kind, payload from task_events where task_id = ? "
+        "and kind in ('blocked', 'unblocked', 'status') order by id desc limit 1",
+        (task_id,)).fetchone()
+    if row is None:
+        return False
+    if row["kind"] == "blocked":
+        return True
+    if row["kind"] == "status":
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        return (isinstance(payload, dict) and payload.get("status") == "blocked"
+                and payload.get("actor") != "worker")
+    return False
+
+
+def _promote_ready_children(con: sqlite3.Connection, task_id: str, now: int) -> list[str]:
+    """Promote direct children a terminal parent just released (recompute subset)."""
+    promoted: list[str] = []
+    for link in con.execute("select child_id from task_links where parent_id = ?",
+                            (task_id,)).fetchall():
+        cid = link["child_id"]
+        child = con.execute(
+            "select status, consecutive_failures, max_retries from tasks where id = ?",
+            (cid,)).fetchone()
+        if child is None or child["status"] not in ("todo", "blocked"):
+            continue
+        if child["status"] == "blocked" and _sticky_block(con, cid):
+            continue
+        limit = child["max_retries"]
+        if limit is None:
+            limit = DEFAULT_FAILURE_LIMIT
+        if int(child["consecutive_failures"] or 0) >= int(limit):
+            continue
+        if _open_parents(con, cid):
+            continue
+        con.execute("update tasks set status = 'ready' where id = ? and status = ?",
+                    (cid, child["status"]))
+        con.execute(
+            "insert into task_events (task_id, run_id, kind, payload, created_at) "
+            "values (?, null, 'promoted', ?, ?)",
+            (cid, json.dumps({"status": "ready", "reason": "parent_terminated"},
+                             ensure_ascii=False), now))
+        promoted.append(cid)
+    return promoted
+
+
+def _reap_scratch_workspace(con: sqlite3.Connection, task_id: str, row) -> bool:
+    """Best-effort removal of a managed scratch workspace on archive.
+
+    Safe subset of the kernel cleanup: only ``workspace_kind='scratch'`` under the
+    kanban-managed root, never an opencode task dir (preserved for forensics),
+    and never while a child still needs the dir. ``worktree`` cleanup stays with
+    the kernel's archive/gc path.
+    """
+    if _row_get(row, "workspace_kind") != "scratch":
+        return False
+    path = _row_get(row, "workspace_path")
+    if not path:
+        return False
+    try:
+        wp = Path(path).resolve(strict=False)
+        scratch_root = Path(_scratch_root()).resolve(strict=False)
+        opencode_root = Path(_opencode_dir()).resolve(strict=False)
+    except (OSError, ValueError):
+        return False
+    if wp == opencode_root or wp.is_relative_to(opencode_root):
+        return False
+    if wp != scratch_root and not wp.is_relative_to(scratch_root):
+        return False
+    if con.execute(
+        "select 1 from task_links l join tasks t on t.id = l.child_id "
+        "where l.parent_id = ? and t.status not in ('done', 'archived') limit 1",
+        (task_id,)).fetchone():
+        return False
+    if wp.is_dir():
+        shutil.rmtree(wp, ignore_errors=True)
+        return True
+    return False
+
+
+def _signal_worker(pid: int, claim_lock: str, started_at=None) -> bool:
+    """SIGTERM, then SIGKILL after a short grace, a host-local worker we stopped.
+
+    The worker's own SIGTERM handler group-kills its ``opencode acp`` child, so
+    signalling the wrapper is enough. Refuses when the pid's start ticks no
+    longer match the spawn fingerprint (PID recycled) or the lock is another host.
+    """
+    if not claim_lock or not claim_lock.startswith(f"{_hostname()}:"):
+        return False
+    expected = _fingerprint_start_ticks(started_at)
+    if expected is not None:
+        actual = _pid_start_ticks(int(pid))
+        if actual is not None and actual != expected:
+            return False
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return True
+        time.sleep(0.1)
+    try:
+        os.kill(int(pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    return True
+
+
+def _insert_event(con: sqlite3.Connection, task_id: str, kind: str, payload,
+                  now: int, run_id=None) -> None:
+    con.execute(
+        "insert into task_events (task_id, run_id, kind, payload, created_at) "
+        "values (?, ?, ?, ?, ?)",
+        (task_id, run_id, kind,
+         json.dumps(payload, ensure_ascii=False) if payload is not None else None, now))
 
 
 def _transition_allowed(current: str, target: str) -> bool:
@@ -421,19 +674,186 @@ def _row_get(row: sqlite3.Row, key: str, default: Any = None) -> Any:
 
 
 def _claim_is_live(row: sqlite3.Row) -> bool:
-    """Kernel-style live-claim fence: host-local lock + pid that is still alive.
-    A remote lock or a dead pid is not a fence (the kernel sweeps those)."""
+    """Kernel-style live-claim fence: host-local lock + live pid, identity-checked.
+
+    A remote lock or a dead pid is not a fence (the kernel sweeps those). The
+    host must match ``socket.gethostname()`` (what the kernel stamps into
+    ``claim_lock``), and a spawning worker's start ticks are compared so a
+    recycled pid of an unrelated process never fakes a live claim.
+    """
     lock = _row_get(row, "claim_lock")
     pid = _row_get(row, "worker_pid")
     if not lock or not pid:
         return False
-    if not lock.startswith(f"{os.uname().nodename}:"):
+    if not lock.startswith(f"{_hostname()}:"):
         return False
     try:
         os.kill(int(pid), 0)
-        return True
     except (ProcessLookupError, PermissionError, ValueError, OverflowError):
         return False
+    expected = _fingerprint_start_ticks(_row_get(row, "worker_started_at"))
+    if expected is not None:
+        actual = _pid_start_ticks(int(pid))
+        if actual is not None and actual != expected:
+            return False  # pid recycled: the worker we claimed is gone
+    return True
+
+
+def _prepare_transition(con, task_id, row, new_status, result, reason,
+                        allow_empty_result, force, now):
+    """Resolve the effective target and run the pre-write guards.
+
+    Returns ``(refusal_detail, state)``. ``refusal_detail`` is handed to
+    ``_refuse`` and ``state`` is ``None``; refusals leave the row untouched (the
+    caller's opened txn is rolled back when the connection closes).
+    """
+    old_status = row["status"]
+    effective_status = new_status
+    # A reviewer run leaving running back to the pool resumes review, not ready
+    # (kernel _retry_status_for_run), so a crash can't turn it into impl work.
+    if new_status == "ready" and old_status == "running" and row["current_run_id"] is not None:
+        if _retry_status_for_run(con, task_id, row["current_run_id"]) == "review":
+            effective_status = "review"
+    open_parents = (
+        _open_parents(con, task_id)
+        if effective_status in ("ready", "done", "review") else [])
+    if open_parents:
+        return {
+            "refused": (f"cannot move to {effective_status!r}: unsatisfied parent "
+                        "dependencies -- complete the parents first"),
+            "task_id": task_id, "target_status": effective_status,
+            "open_parents": [{"id": p["id"], "status": p["status"]} for p in open_parents],
+        }, None
+    effective_result = (result or "").strip() or (row["result"] or "").strip()
+    if effective_status == "done" and not effective_result:
+        if not allow_empty_result:
+            return {
+                "refused": ("done transition with an empty result string -- pass a "
+                            "non-empty result, or allow_empty_result=True with a "
+                            "non-empty reason to override"),
+                "task_id": task_id, "current_status": old_status}, None
+        if not reason.strip():
+            return {"refused": "empty-result override requires a non-empty reason",
+                    "task_id": task_id, "current_status": old_status}, None
+    leaves_running = old_status == "running"
+    was_live = _claim_is_live(row) if leaves_running else False
+    if was_live:
+        if not force:
+            return {
+                "refused": ("task is under a LIVE worker claim -- use the kernel "
+                            "verbs (reclaim/complete) or pass force=True with a "
+                            "non-empty reason"),
+                "task_id": task_id, "current_status": old_status,
+                "claim_lock": row["claim_lock"], "worker_pid": row["worker_pid"]}, None
+        if not reason.strip():
+            return {"refused": ("force override of a live claim requires a non-empty "
+                                "reason"),
+                    "task_id": task_id, "current_status": old_status}, None
+    clears_claim = leaves_running or new_status == "archived"
+    would_set_completed_at = _completed_at_for(effective_status, now)
+    plan = {
+        "task_id": task_id, "from_status": old_status,
+        "to_status": new_status, "effective_status": effective_status,
+        "completed_at_would_be": (would_set_completed_at
+                                  if effective_status == "done"
+                                  else (None if old_status == "done" else "unchanged")),
+        "result_would_be_set": bool(effective_status == "done" and (result or "").strip()),
+        "claim_would_be_cleared": clears_claim,
+        "worker_would_be_signalled": was_live,
+        "audit_event": "status",
+        "dry_run": False,
+    }
+    return None, {
+        "effective_status": effective_status,
+        "effective_result": effective_result,
+        "leaves_running": leaves_running,
+        "was_live": was_live,
+        "clears_claim": clears_claim,
+        "plan": plan,
+    }
+
+
+def _write_transition(con, task_id, old_status, new_status, effective_status,
+                      result, reason, effective_result, clears_claim, now):
+    """Apply one guarded UPDATE and its events inside the caller's open txn.
+
+    Returns ``{"refused": ...}`` (already rolled back) or
+    ``{"run_closed": ..., "completed_at": ...}`` once committed.
+    """
+    set_clauses = [
+        "status = ?",
+        "completed_at = case when ? = 'done' then ? "
+        "when ? = 'done' then null else completed_at end",
+    ]
+    params: list[Any] = [effective_status, effective_status,
+                         _completed_at_for(effective_status, now), old_status]
+    if effective_status == "done" and (result or "").strip():
+        set_clauses.append("result = ?")
+        params.append(result[:MAX_RESULT_CHARS])
+    if clears_claim:
+        set_clauses.extend([
+            "claim_lock = NULL", "claim_expires = NULL", "worker_pid = NULL",
+            "worker_started_at = NULL", "current_run_id = NULL"])
+    if effective_status == "done":
+        set_clauses.extend([
+            "block_kind = NULL", "block_recurrences = 0",
+            "consecutive_failures = 0", "last_failure_error = NULL"])
+    elif effective_status == "ready":
+        set_clauses.extend(["consecutive_failures = 0", "last_failure_error = NULL"])
+    params.extend([task_id, old_status])
+    cur = con.execute(
+        f"update tasks set {', '.join(set_clauses)} where id = ? and status = ?", params)
+    if cur.rowcount != 1:
+        con.rollback()
+        return {"refused": ("UPDATE rowcount != 1 -- transaction rolled back, nothing "
+                            "written"),
+                "rowcount": cur.rowcount, "task_id": task_id}
+    run_closed = None
+    if clears_claim:
+        open_run = con.execute(
+            "select id from task_runs where task_id = ? and ended_at is null "
+            "order by id desc limit 1", (task_id,)).fetchone()
+        if open_run is not None:
+            run_closed = open_run["id"]
+            con.execute(
+                "update task_runs set status = 'reclaimed', outcome = 'reclaimed', "
+                "summary = ?, ended_at = ? where id = ? and ended_at is null",
+                (f"task left running via mcp {old_status}->{effective_status}", now,
+                 run_closed))
+    # Emit exactly ONE event for the transition: the kernel's canonical kind so
+    # the sticky-block guard and the notifier's per-event wake/ping behave as
+    # they do for a kernel write (emitting both status and blocked would
+    # double-ping the subscriber). Plain moves (ready/todo/scheduled/triage)
+    # have no canonical kind and keep the generic ``status`` audit row.
+    audit = {"from": old_status, "status": effective_status,
+             "requested_status": new_status, "actor": "mcp",
+             "reason": reason or None, "tool": "kanban_update_status"}
+    if effective_status == "blocked":
+        audit.update({"source_status": old_status})
+        event_kind = "blocked"
+    elif old_status == "blocked" and effective_status in ("ready", "todo"):
+        event_kind = "unblocked"
+    elif effective_status == "done":
+        audit["summary"] = effective_result[:MAX_SUMMARY_CHARS] or None
+        event_kind = "completed"
+    elif effective_status == "review":
+        audit["summary"] = ((result or reason)[:MAX_SUMMARY_CHARS] or None)
+        event_kind = "review_requested"
+    else:
+        event_kind = "status"
+    _insert_event(con, task_id, event_kind, audit, now, run_id=run_closed)
+    after = con.execute(
+        "select status, completed_at, typeof(completed_at) as ct_type "
+        "from tasks where id = ?", (task_id,)).fetchone()
+    if (after["completed_at"] is not None
+            and (after["ct_type"] != "integer" or not isinstance(after["completed_at"], int))):
+        con.rollback()
+        return {"refused": ("post-write type check failed: completed_at is not a unix "
+                            "INT (2026-11-24 web-board-500 class) -- rolled back"),
+                "completed_at_sqlite_typeof": after["ct_type"],
+                "completed_at_python_type": type(after["completed_at"]).__name__}
+    con.commit()
+    return {"run_closed": run_closed, "completed_at": after["completed_at"]}
 
 
 @mcp.tool()
@@ -443,21 +863,25 @@ def kanban_update_status(task_id: str, new_status: str, result: str = "",
                          force: bool = False) -> str:
     """Transition ONE task by exact id to an allowed status (single-row write).
 
-    Guards, in order: task must exist; affected-row preflight (the SELECT
-    equivalent of the UPDATE's WHERE id = :id must match exactly 1 row -- a
-    broad WHERE is refused with the row count and ids); the transition must
-    match the board's manual move matrix; a task under a LIVE worker claim
-    refuses all transitions unless force=True with a non-empty reason (the
-    kernel's LiveClaimError fence); done transitions whose effective result
-    string is empty are refused unless allow_empty_result=True with a
-    non-empty reason (a non-empty ``result`` argument supplies it directly).
-    On accept: one UPDATE (rowcount must be 1, else rollback; ``result`` is
-    written only on done transitions), claim bookkeeping cleanup when the
-    task leaves ``running`` or is archived (claim fields cleared, any open
-    task_run closed as 'reclaimed' -- mirroring the kernel's archive/reclaim),
-    an audit task_events row (kind='status', actor='mcp', before/after), and
-    a post-write type check that completed_at is a unix INT. dry_run=True
-    reports what would change without writing.
+    Guards, in order: task must exist; affected-row preflight and every further
+    read happen INSIDE a ``BEGIN IMMEDIATE`` transaction (no read-then-write
+    race on the claim row); the transition must match the board's manual move
+    matrix; a ``ready``/``done``/``review`` target requires every direct parent
+    to be ``done``/``archived`` (kernel dependency gate); a task under a LIVE
+    worker claim refuses unless force=True with a non-empty reason (kernel
+    LiveClaimError fence); done transitions with an empty effective result are
+    refused unless allow_empty_result=True with a reason.
+
+    On accept: status change with the kernel's bookkeeping (leaving ``running``
+    clears the claim and closes the run as reclaimed; ``done`` clears
+    block/failure counters; ``running->ready`` resumes ``review`` when the claim
+    was a reviewer's; ``ready`` resets the failure budget). It writes the
+    ``status`` audit row AND the canonical event the kernel would (``blocked`` /
+    ``unblocked`` / ``completed`` / ``review_requested``) so the "sticky block"
+    guard and event-based notifiers see it. Post-commit it SIGTERMs a host-local
+    worker it stopped, promotes freed children, and reaps a managed scratch
+    workspace on archive. completed_at is type-checked to be a unix INT before
+    commit. dry_run=True reports the plan without writing.
     """
     if not re.fullmatch(r"t_[0-9a-f]+", task_id):
         return _refuse("kanban_update_status", {
@@ -467,8 +891,9 @@ def kanban_update_status(task_id: str, new_status: str, result: str = "",
             "refused": "unknown target status",
             "target_status": new_status, "allowed_statuses": sorted(VALID_STATUSES)})
     now = int(time.time())
-    con = _rw_connect(KANBAN_DB)
+    con = _rw_connect(_kanban_db())
     try:
+        con.execute("begin immediate")
         pre = _preflight_rows(con, "id = ?", (task_id,))
         if not pre:
             return _refuse("kanban_update_status", {
@@ -490,96 +915,21 @@ def kanban_update_status(task_id: str, new_status: str, result: str = "",
                 "target_status": new_status,
                 "allowed_from_current": sorted(
                     STATUS_TRANSITIONS.get(old_status, frozenset()))})
-        result_now = (row["result"] or "").strip()
-        effective_result = (result or "").strip() or result_now
-        would_set_completed_at = _completed_at_for(new_status, now)
-        plan = {
-            "task_id": task_id, "from_status": old_status, "to_status": new_status,
-            "completed_at_would_be": (would_set_completed_at
-                                      if new_status == "done"
-                                      else (None if old_status == "done" else "unchanged")),
-            "result_would_be_set": bool(new_status == "done" and (result or "").strip()),
-            "claim_would_be_cleared": bool(old_status == "running" or new_status == "archived"),
-            "audit_event": "status",
-            "dry_run": bool(dry_run),
-        }
-        if new_status == "done" and not effective_result:
-            if not allow_empty_result:
-                return _refuse("kanban_update_status", {
-                    "refused": ("done transition with an empty result string -- pass a "
-                                "non-empty result, or allow_empty_result=True with a "
-                                "non-empty reason to override"),
-                    "task_id": task_id, "current_status": old_status})
-            if not reason.strip():
-                return _refuse("kanban_update_status", {
-                    "refused": ("empty-result override requires a non-empty reason"),
-                    "task_id": task_id, "current_status": old_status})
-        leaves_running = old_status == "running"
-        clears_claim = leaves_running or new_status == "archived"
-        if leaves_running and _claim_is_live(row):
-            if not force:
-                return _refuse("kanban_update_status", {
-                    "refused": ("task is under a LIVE worker claim -- use the kernel "
-                                "verbs (reclaim/complete) or pass force=True with a "
-                                "non-empty reason"),
-                    "task_id": task_id, "current_status": old_status,
-                    "claim_lock": row["claim_lock"], "worker_pid": row["worker_pid"]})
-            if not reason.strip():
-                return _refuse("kanban_update_status", {
-                    "refused": ("force override of a live claim requires a non-empty "
-                                "reason"),
-                    "task_id": task_id, "current_status": old_status})
+        refusal, state = _prepare_transition(
+            con, task_id, row, new_status, result, reason, allow_empty_result, force, now)
+        if refusal is not None:
+            return _refuse("kanban_update_status", refusal)
         if dry_run:
-            return _json(plan)
-        con.execute("begin immediate")
-        set_result_sql = ", result = ?" if (new_status == "done" and (result or "").strip()) else ""
-        clear_claim_sql = (", claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, "
-                           "worker_started_at = NULL, current_run_id = NULL") if clears_claim else ""
-        cur = con.execute(
-            f"update tasks set status = ?, completed_at = case when ? = 'done' then ? "
-            f"when ? = 'done' then null else completed_at end{set_result_sql}"
-            f"{clear_claim_sql} "
-            "where id = ? and status = ?",
-            (new_status, new_status, would_set_completed_at, old_status,
-             *([result] if set_result_sql else []), task_id, old_status))
-        if cur.rowcount != 1:
             con.rollback()
-            return _refuse("kanban_update_status", {
-                "refused": ("UPDATE rowcount != 1 -- transaction rolled back, nothing "
-                            "written"),
-                "rowcount": cur.rowcount, "task_id": task_id})
-        run_closed = None
-        if clears_claim:
-            open_run = con.execute(
-                "select id from task_runs where task_id = ? and ended_at is null "
-                "order by id desc limit 1", (task_id,)).fetchone()
-            if open_run is not None:
-                run_closed = open_run["id"]
-                con.execute(
-                    "update task_runs set status = 'reclaimed', outcome = 'reclaimed', "
-                    "summary = ?, ended_at = ? where id = ? and ended_at is null",
-                    (f"task left running via mcp {old_status}->{new_status}", now,
-                     run_closed))
-        con.execute(
-            "insert into task_events (task_id, run_id, kind, payload, created_at) "
-            "values (?, null, ?, ?, ?)",
-            (task_id, "status",
-             json.dumps({"from": old_status, "status": new_status, "actor": "mcp",
-                         "reason": reason or None,
-                         "tool": "kanban_update_status"}, ensure_ascii=False),
-             now))
-        after = con.execute(
-            "select status, completed_at, typeof(completed_at) as ct_type "
-            "from tasks where id = ?", (task_id,)).fetchone()
-        if (after["completed_at"] is not None
-                and (after["ct_type"] != "integer" or not isinstance(after["completed_at"], int))):
-            con.rollback()
-            return _refuse("kanban_update_status", {
-                "refused": ("post-write type check failed: completed_at is not a unix "
-                            "INT (2026-11-24 web-board-500 class) -- rolled back"),
-                "completed_at_sqlite_typeof": after["ct_type"],
-                "completed_at_python_type": type(after["completed_at"]).__name__})
-        con.commit()
+            state["plan"]["dry_run"] = True
+            return _json(state["plan"])
+        written = _write_transition(
+            con, task_id, old_status, new_status, state["effective_status"],
+            result, reason, state["effective_result"], state["clears_claim"], now)
+        if "refused" in written:
+            return _refuse("kanban_update_status", written)
+        run_closed = written["run_closed"]
+        completed_at = written["completed_at"]
     except sqlite3.Error as exc:
         try:
             con.rollback()
@@ -588,10 +938,36 @@ def kanban_update_status(task_id: str, new_status: str, result: str = "",
         return _fail("kanban_update_status", exc)
     finally:
         con.close()
-    return _json({**plan, "rows_affected": 1, "written": True,
-                  "completed_at": _ts(after["completed_at"]),
-                  "run_closed": run_closed, "claim_cleared": clears_claim})
 
+    # Post-commit side effects: none of these may hold the write lock.
+    signalled = False
+    if state["was_live"]:
+        signalled = _signal_worker(int(row["worker_pid"]), row["claim_lock"] or "",
+                                   row["worker_started_at"])
+    children_promoted: list[str] = []
+    workspace_reaped = False
+    if state["effective_status"] in ("done", "archived"):
+        try:
+            con2 = _rw_connect(_kanban_db())
+            try:
+                con2.execute("begin immediate")
+                children_promoted = _promote_ready_children(con2, task_id, int(time.time()))
+                con2.commit()
+                if state["effective_status"] == "archived":
+                    workspace_reaped = _reap_scratch_workspace(con2, task_id, row)
+            except sqlite3.Error as exc:
+                con2.rollback()
+                _log(f"kanban_update_status: post-commit side effect skipped: {exc}")
+            finally:
+                con2.close()
+        except sqlite3.Error as exc:
+            _log(f"kanban_update_status: post-commit connect skipped: {exc}")
+    return _json({**state["plan"], "rows_affected": 1, "written": True,
+                  "completed_at": _ts(completed_at),
+                  "run_closed": run_closed, "claim_cleared": state["clears_claim"],
+                  "worker_signalled": signalled,
+                  "children_promoted": children_promoted,
+                  "workspace_reaped": workspace_reaped})
 
 if __name__ == "__main__":
     _log("serving kanban tools (reads + guarded writes) on stdio")

@@ -12,9 +12,61 @@ reaches the call site.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from typing import Optional
+
+
+def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True when the newest block-ish event says the block waits for an operator.
+
+    An explicit ``kanban_block`` (#28712) appends ``kind='blocked'``; a breaker
+    trip ``_record_task_failure`` stamps ``gave_up`` with ``sticky``. Those trip
+    on a policy independent of ``consecutive_failures``, so ``recompute_ready``'s
+    counter check cannot see them — without this the trip is promoted back to
+    ``ready`` in the same tick and the card respawns forever. A plain
+    (unified-budget) ``gave_up`` carries no marker and is judged by the counter,
+    so raising ``failure_limit`` or ``assign_task`` to a fresh profile still
+    releases it; a task with no such event at all (direct DB edit) auto-recovers.
+
+    Operator surfaces that write a generic ``kind='status'`` row instead of the
+    kernel's ``blocked`` event (MCP ``kanban_update_status`` in particular) are
+    honoured here too: a newest ``status`` row whose payload says ``blocked``
+    and is not worker-authored parks the card. Without this the dispatcher's
+    ``recompute_ready`` promotes the block straight back to ``ready`` and it
+    respawns in the same tick. Worker transitions never emit ``status`` (they
+    use ``block_task``), so this cannot make a worker-owned block unretryable.
+    """
+    row = conn.execute(
+        "SELECT kind, payload FROM task_events "
+        "WHERE task_id = ? AND kind IN ('blocked', 'unblocked', 'status') "
+        "ORDER BY id DESC LIMIT 1", (task_id,),
+    ).fetchone()
+    if row is not None:
+        if row["kind"] == "blocked":
+            return True
+        if row["kind"] == "status":
+            try:
+                payload = json.loads(row["payload"] or "{}")
+            except (TypeError, ValueError):
+                payload = {}
+            if (isinstance(payload, dict)
+                    and payload.get("status") == "blocked"
+                    and payload.get("actor") != "worker"):
+                return True
+    trip = conn.execute(
+        "SELECT payload FROM task_events "
+        "WHERE task_id = ? AND kind = 'gave_up' AND id > COALESCE("
+        "  (SELECT MAX(id) FROM task_events WHERE task_id = ? AND kind = 'unblocked'), 0) "
+        "ORDER BY id DESC LIMIT 1", (task_id, task_id),
+    ).fetchone()
+    if not trip:
+        return False
+    try:
+        return bool(json.loads(trip["payload"] or "{}").get("sticky"))
+    except (TypeError, ValueError):
+        return False
 
 
 def _terminate_operator_taken_worker(
