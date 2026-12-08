@@ -17,6 +17,8 @@ import os
 import sqlite3
 from typing import Optional
 
+from hermes_cli.kanban_scope import stop_run_scope
+
 
 def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     """True when the newest block-ish event says the block waits for an operator.
@@ -92,11 +94,18 @@ def _terminate_operator_taken_worker(
         "SELECT worker_pid, claim_lock, worker_started_at FROM task_runs WHERE id = ?",
         (run_id,),
     ).fetchone()
-    if row is None or not row["worker_pid"] or int(row["worker_pid"]) == os.getpid():
-        return
-    termination = kb._terminate_reclaimed_worker(
-        row["worker_pid"], row["claim_lock"], signal_fn=signal_fn,
-        started_at=row["worker_started_at"])
+    pid = row["worker_pid"] if row is not None else None
+    if row is not None and pid and int(pid) != os.getpid():
+        termination = kb._terminate_reclaimed_worker(
+            pid, row["claim_lock"], signal_fn=signal_fn,
+            started_at=row["worker_started_at"])
+    else:
+        termination = {"prev_pid": int(pid) if pid else None, "host_local": False,
+                       "termination_attempted": False, "terminated": False,
+                       "sigkill": False, "self_or_no_pid": True}
+    # The worker's transient cgroup survives a detached setsid/nohup battery even
+    # after the PID dies; stop the whole scope so compute dies with the run.
+    termination["scope_stopped"] = stop_run_scope(task_id, run_id)
     with kb.write_txn(conn):
         kb._append_event(conn, task_id, event_kind, termination, run_id=run_id)
 
@@ -142,6 +151,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
     if was_running:
         termination = kb._terminate_reclaimed_worker(
             prev_pid, prev_lock, signal_fn=signal_fn, started_at=prev_started)
+        termination["scope_stopped"] = stop_run_scope(task_id, run_id)
         with kb.write_txn(conn):
             kb._append_event(conn, task_id, "archive_worker_termination", termination, run_id=run_id)
     # ``archived`` parents no longer block children; promote them now.

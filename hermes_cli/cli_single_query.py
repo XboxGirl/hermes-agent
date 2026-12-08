@@ -464,6 +464,12 @@ def _install_single_query_signal_handlers(cli):
         with suppress(Exception):
             from tools.environments.base import kill_live_foreground_processes
             kill_live_foreground_processes(now=True)
+        # And the worker's transient cgroup: setsid/nohup "long work" is in the
+        # same scope but escapes the process group, so writing cgroup.kill is the
+        # only thing that tears down the detached battery with the worker.
+        with suppress(Exception):
+            from hermes_cli.kanban_scope import kill_own_worker_scope
+            kill_own_worker_scope()
         os._exit(0)
 
     def _signal_handler_q(signum, frame):

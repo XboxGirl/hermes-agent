@@ -53,6 +53,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -632,6 +633,47 @@ def _signal_worker(pid: int, claim_lock: str, started_at=None) -> bool:
     return True
 
 
+def _stop_scope(task_id: str, run_id) -> bool:
+    """Stop the run's transient systemd scope, reaping its whole cgroup.
+
+    The dispatcher gives each worker ``hermes-worker-kanban-<task>-run-<run>``;
+    a ``--scope`` unit outlives a plain PID (and a ``setsid``/``nohup`` battery
+    keeps it non-empty), so operator stops must stop the scope. Idempotent: an
+    already-unloaded unit counts as success.
+    """
+    if run_id is None:
+        return False
+    try:
+        unit = f"hermes-worker-kanban-{task_id}-run-{int(run_id)}.scope"
+    except (TypeError, ValueError):
+        return False
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        return False
+    uid_runtime = f"/run/user/{os.getuid()}"
+    runtime = uid_runtime if os.path.isdir(uid_runtime) else (
+        os.environ.get("XDG_RUNTIME_DIR") or uid_runtime)
+    # Minimal, non-secret env: systemctl only needs a PATH and the user bus.
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/home/hermes"),
+        "XDG_RUNTIME_DIR": runtime,
+    }
+    bus = os.path.join(runtime, "bus")
+    if os.path.exists(bus):
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+    try:
+        result = subprocess.run(
+            [systemctl, "--user", "stop", unit],
+            capture_output=True, timeout=15, stdin=subprocess.DEVNULL, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode != 0:
+        err = (result.stderr or b"").decode("utf-8", "replace").lower()
+        return any(marker in err for marker in ("not loaded", "not found", "does not exist"))
+    return True
+
+
 def _insert_event(con: sqlite3.Connection, task_id: str, kind: str, payload,
                   now: int, run_id=None) -> None:
     con.execute(
@@ -944,6 +986,12 @@ def kanban_update_status(task_id: str, new_status: str, result: str = "",
     if state["was_live"]:
         signalled = _signal_worker(int(row["worker_pid"]), row["claim_lock"] or "",
                                    row["worker_started_at"])
+    scope_stopped = False
+    if state["leaves_running"] or new_status == "archived":
+        # Stop the run's transient scope even if the worker PID is already gone:
+        # a detached setsid/nohup battery keeps the scope (and itself) alive.
+        scope_stopped = _stop_scope(
+            task_id, run_closed if run_closed is not None else row["current_run_id"])
     children_promoted: list[str] = []
     workspace_reaped = False
     if state["effective_status"] in ("done", "archived"):
@@ -966,6 +1014,7 @@ def kanban_update_status(task_id: str, new_status: str, result: str = "",
                   "completed_at": _ts(completed_at),
                   "run_closed": run_closed, "claim_cleared": state["clears_claim"],
                   "worker_signalled": signalled,
+                  "scope_stopped": scope_stopped,
                   "children_promoted": children_promoted,
                   "workspace_reaped": workspace_reaped})
 

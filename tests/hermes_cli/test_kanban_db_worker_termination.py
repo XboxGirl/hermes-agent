@@ -162,3 +162,37 @@ def test_operator_status_ready_clears_stickiness(kanban_home):
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (t,))
         assert kb._has_sticky_block(conn, t) is False
+
+
+def _record_scope_stops(monkeypatch):
+    import hermes_cli.kanban_db_worker_termination as wt
+    calls = []
+    monkeypatch.setattr(
+        wt, "stop_run_scope",
+        lambda tid, rid, **kw: calls.append((tid, rid)) or True)
+    return calls
+
+
+def test_operator_block_stops_run_scope(kanban_home, monkeypatch):
+    """A detached setsid battery lives in the run's transient scope; operator
+    block must stop that scope, not just the worker PID (defect 2)."""
+    calls = _record_scope_stops(monkeypatch)
+    with kbc.connect() as conn:
+        t = _running_with_worker(conn, monkeypatch)
+        run_id = kb.get_task(conn, t).current_run_id
+        assert kb.block_task(
+            conn, t, reason="parked", signal_fn=lambda pid, sig: None) is True
+        assert calls == [(t, run_id)]
+        payload = _termination_event(conn, t, "block_worker_termination")
+        assert payload["scope_stopped"] is True
+
+
+def test_archive_stops_run_scope(kanban_home, monkeypatch):
+    calls = _record_scope_stops(monkeypatch)
+    with kbc.connect() as conn:
+        t = _running_with_worker(conn, monkeypatch)
+        run_id = kb.get_task(conn, t).current_run_id
+        assert kb.archive_task(conn, t, signal_fn=lambda pid, sig: None) is True
+        assert calls == [(t, run_id)]
+        payload = _termination_event(conn, t, "archive_worker_termination")
+        assert payload["scope_stopped"] is True
