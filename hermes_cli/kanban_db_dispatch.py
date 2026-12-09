@@ -1887,6 +1887,44 @@ def configured_max_in_progress() -> Optional[int]:
     return ival if ival >= 1 else None
 
 
+def configured_max_in_progress_per_profile() -> Optional[int]:
+    """Read the uniform ``kanban.max_in_progress_per_profile`` scalar cap."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (load_config_readonly() or {}).get("kanban", {}).get(
+            "max_in_progress_per_profile")
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    try:
+        ival = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return ival if ival >= 1 else None
+
+
+def configured_max_in_progress_by_profile() -> Optional[dict[str, int]]:
+    """Read ``kanban.max_in_progress_by_profile`` as ``{assignee: cap}``."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (load_config_readonly() or {}).get("kanban", {}).get(
+            "max_in_progress_by_profile")
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    parsed: dict[str, int] = {}
+    for name, value in raw.items():
+        try:
+            ival = int(value)
+        except (TypeError, ValueError):
+            continue
+        if name is not None and ival >= 1:
+            parsed[str(name)] = ival
+    return parsed or None
+
+
 def count_running_tasks(conn: sqlite3.Connection) -> int:
     """Number of tasks in ``status='running'``.
 
@@ -1973,6 +2011,7 @@ def dispatch_once(
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    max_in_progress_by_profile: Optional[dict[str, int]] = None,
     reconcile_orphans: bool = True,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
@@ -1996,6 +2035,7 @@ def dispatch_once(
             board=board,
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            max_in_progress_by_profile=max_in_progress_by_profile,
             reconcile_orphans=reconcile_orphans,
         )
 
@@ -2032,6 +2072,19 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
         return spawn_fn(task, workspace)
 
 
+def _profile_cap(
+    assignee: Optional[str], per_profile_caps: Optional[dict[str, int]],
+    per_profile_default: Optional[int],
+) -> Optional[int]:
+    """Effective cap for one assignee: explicit map entry, else the uniform
+    scalar, else None (uncapped)."""
+    if assignee and per_profile_caps:
+        cap = per_profile_caps.get(assignee)
+        if cap is not None:
+            return cap
+    return per_profile_default
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2044,8 +2097,9 @@ def _dispatch_lane_task(
     board: Optional[str],
     failure_limit: int,
     spawn_fn,
-    per_profile_cap: Optional[int],
     per_profile_running: dict[str, int],
+    per_profile_caps: Optional[dict[str, int]] = None,
+    per_profile_default: Optional[int] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -2075,9 +2129,10 @@ def _dispatch_lane_task(
         return False
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
-    if per_profile_cap is not None:
+    cap = _profile_cap(assignee, per_profile_caps, per_profile_default)
+    if cap is not None:
         current = per_profile_running.get(assignee, 0)
-        if current >= per_profile_cap:
+        if current >= cap:
             result.skipped_per_profile_capped.append((task_id, assignee, current))
             return False
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
@@ -2098,7 +2153,7 @@ def _dispatch_lane_task(
     def _count_spawn(name: str) -> None:
         # Later rows in this tick respect the per-profile cap; subsequent
         # ticks re-query from the DB.
-        if per_profile_cap is not None and name:
+        if name and _profile_cap(name, per_profile_caps, per_profile_default) is not None:
             per_profile_running[name] = per_profile_running.get(name, 0) + 1
 
     if dry_run:
@@ -2289,8 +2344,9 @@ def _any_spawnable_review(
     conn: sqlite3.Connection,
     review_rows: list[sqlite3.Row],
     *,
-    per_profile_cap: Optional[int] = None,
     per_profile_running: Optional[dict[str, int]] = None,
+    per_profile_caps: Optional[dict[str, int]] = None,
+    per_profile_default: Optional[int] = None,
 ) -> bool:
     """Mirror review dispatch gates before reserving ready-lane capacity.
 
@@ -2310,7 +2366,8 @@ def _any_spawnable_review(
             continue
         if profile_exists is not None and not profile_exists(assignee):
             continue
-        if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
+        cap = _profile_cap(assignee, per_profile_caps, per_profile_default)
+        if cap is not None and running.get(assignee, 0) >= cap:
             continue
         if check_respawn_guard(conn, row["id"], lane="review") is None:
             return True
@@ -2348,6 +2405,7 @@ def _dispatch_once_locked(
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    max_in_progress_by_profile: Optional[dict[str, int]] = None,
     reconcile_orphans: bool = True,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
@@ -2374,16 +2432,26 @@ def _dispatch_once_locked(
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
     # Resolved BEFORE the review reservation so the reservation can see which
     # review rows the lane loop would refuse this tick.
-    per_profile_cap = max_in_progress_per_profile if (
-        # Per-profile concurrency cap (#21582): when set, track how many workers each assignee already has
-        # in flight, and refuse to spawn when this would push that assignee past the cap. Prevents fan-out
-        # workloads from melting a single profile's local model / API quota / browser pool while leaving
-        # other profiles idle.
-        isinstance(max_in_progress_per_profile, int)
-        and max_in_progress_per_profile > 0
+    # Two layers (#21582 + per-assignee map): the uniform scalar applies to every
+    # assignee; an explicit max_in_progress_by_profile entry overrides it for that
+    # assignee. Prevents fan-out from melting one profile's local model / API
+    # quota / browser pool while leaving others idle.
+    per_profile_caps: Optional[dict[str, int]] = None
+    if isinstance(max_in_progress_by_profile, dict):
+        parsed: dict[str, int] = {}
+        for name, raw in max_in_progress_by_profile.items():
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if value >= 1 and name is not None:
+                parsed[str(name)] = value
+        per_profile_caps = parsed or None
+    per_profile_default = max_in_progress_per_profile if (
+        isinstance(max_in_progress_per_profile, int) and max_in_progress_per_profile > 0
     ) else None
     per_profile_running: dict[str, int] = {}
-    if per_profile_cap is not None:
+    if per_profile_caps is not None or per_profile_default is not None:
         for prow in conn.execute(
             "SELECT assignee, COUNT(*) AS n FROM tasks "
             "WHERE status = 'running' AND assignee IS NOT NULL "
@@ -2397,13 +2465,15 @@ def _dispatch_once_locked(
     ready_budget = spawn_budget
     if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
         conn, review_rows,
-        per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        per_profile_running=per_profile_running,
+        per_profile_caps=per_profile_caps, per_profile_default=per_profile_default,
     ):
         ready_budget = max(spawn_budget - 1, 0)
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
-        per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        per_profile_running=per_profile_running,
+        per_profile_caps=per_profile_caps, per_profile_default=per_profile_default,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0
@@ -3030,6 +3100,8 @@ def run_daemon(
                     max_spawn=max_spawn,
                     max_in_progress=max_in_progress,
                     failure_limit=failure_limit,
+                    max_in_progress_per_profile=configured_max_in_progress_per_profile(),
+                    max_in_progress_by_profile=configured_max_in_progress_by_profile(),
                 )
             if on_tick is not None:
                 with contextlib.suppress(Exception):

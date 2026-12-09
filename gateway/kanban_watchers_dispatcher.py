@@ -42,6 +42,34 @@ class _DispatcherSettings:
     reconcile_orphans: bool
     default_assignee: Optional[str]
     max_in_progress_per_profile: Optional[int]
+    max_in_progress_by_profile: Optional[dict[str, int]]
+
+
+def _positive_int_map_setting(kanban_cfg: dict, key: str) -> Optional[dict[str, int]]:
+    """Parse an optional ``kanban.<key>`` ``{assignee: cap}`` map; invalid rows drop."""
+    raw = kanban_cfg.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        logger.warning("kanban dispatcher: kanban.%s=%r is not a mapping; ignoring", key, raw)
+        return None
+    parsed: dict[str, int] = {}
+    for name, value in raw.items():
+        try:
+            ival = int(value)
+        except (TypeError, ValueError):
+            logger.warning("kanban dispatcher: kanban.%s[%r]=%r is not an int; ignoring",
+                           key, name, value)
+            continue
+        if ival < 1:
+            logger.warning("kanban dispatcher: kanban.%s[%r]=%r is below 1; ignoring",
+                           key, name, value)
+            continue
+        parsed[str(name)] = ival
+    if not parsed:
+        return None
+    logger.info("kanban dispatcher: %s=%r", key, parsed)
+    return parsed
 
 
 def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettings:
@@ -115,6 +143,7 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         # Per-profile concurrency cap: no single profile's local model / API
         # quota / browser pool gets overwhelmed by a fan-out.
         max_in_progress_per_profile=_positive_int_setting(kanban_cfg, "max_in_progress_per_profile"),
+        max_in_progress_by_profile=_positive_int_map_setting(kanban_cfg, "max_in_progress_by_profile"),
     )
 
 

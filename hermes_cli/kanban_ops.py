@@ -69,6 +69,18 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         max_in_progress_per_profile = kbd._positive_int(
             _kanban_cfg.get("max_in_progress_per_profile"), None
         )
+        by_profile_raw = _kanban_cfg.get("max_in_progress_by_profile")
+        max_in_progress_by_profile = None
+        if isinstance(by_profile_raw, dict):
+            parsed_by_profile = {}
+            for _name, _value in by_profile_raw.items():
+                try:
+                    _ival = int(_value)
+                except (TypeError, ValueError):
+                    continue
+                if _name is not None and _ival >= 1:
+                    parsed_by_profile[str(_name)] = _ival
+            max_in_progress_by_profile = parsed_by_profile or None
         # Memory-derived default when unset — same fallback the gateway applies.
         max_in_progress = kbd.resolve_max_in_progress(
             kbd._positive_int(_kanban_cfg.get("max_in_progress"), None)
@@ -80,6 +92,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         )
     except Exception:
         default_assignee = max_in_progress_per_profile = max_in_progress = None
+        max_in_progress_by_profile = None
         max_spawn = getattr(args, "max", None)
     with kbc.connect_closing() as conn:
         res = kbd.dispatch_once(
@@ -90,6 +103,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             failure_limit=getattr(args, "failure_limit", kbd.DEFAULT_FAILURE_LIMIT),
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            max_in_progress_by_profile=max_in_progress_by_profile,
         )
     if getattr(args, "json", False):
         _print_json({

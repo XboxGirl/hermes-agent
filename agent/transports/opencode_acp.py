@@ -5,9 +5,10 @@ This is the in-process runtime transport used by the Hermes
 opencode CLI over stdio, initialize, open/resume one session, send a prompt,
 collect ``session/update`` notifications, and return when the turn ends.
 
-The lane-era client in ``~/bin/opencode_acp_client.py`` remains the source of
-truth for the wire shapes; this module reuses the same JSON-RPC framing but
-drops the lane-only elicitation spool/transcript machinery.  Elicitation
+The legacy lane-era client was retired with the self-pull lane (cards now run
+as dispatcher-spawned workers); this module is the runtime transport and keeps
+the same JSON-RPC framing without the lane-only elicitation/transcript
+machinery.  Elicitation
 requests are declined (a headless kanban worker has no human to ask) and
 permission requests auto-select an allow-style option, matching the lane's
 default policy.

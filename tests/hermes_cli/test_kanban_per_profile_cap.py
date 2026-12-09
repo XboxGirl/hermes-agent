@@ -104,3 +104,49 @@ def test_capped_tasks_dispatched_on_subsequent_tick(isolated_kanban_home_with_pr
     assert res2.spawned[0][0] != spawned_id  # different task this time
 
 
+def test_override_map_overrides_uniform_scalar(isolated_kanban_home_with_profiles):
+    """Default scalar 2 for all, but ``beta`` overridden to 4."""
+    kb = isolated_kanban_home_with_profiles
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    with kbc.connect_closing() as conn:
+        kb.create_board(slug="default", name="Test")
+        for i in range(5):
+            kb.create_task(conn, title=f"a{i}", assignee="alpha")
+        for i in range(6):
+            kb.create_task(conn, title=f"b{i}", assignee="beta")
+    with kbc.connect_closing() as conn:
+        res = kbd.dispatch_once(
+            conn, spawn_fn=_fake_spawn, dry_run=True,
+            max_in_progress_per_profile=2,
+            max_in_progress_by_profile={"beta": 4},
+        )
+    spawned = [s[1] for s in res.spawned]
+    capped = [c[1] for c in res.skipped_per_profile_capped]
+    assert spawned.count("alpha") == 2
+    assert spawned.count("beta") == 4
+    assert capped.count("alpha") == 3
+    assert capped.count("beta") == 2
+
+
+def test_override_map_works_without_uniform_scalar(isolated_kanban_home_with_profiles):
+    """A map entry caps that assignee; unlisted assignees stay uncapped."""
+    kb = isolated_kanban_home_with_profiles
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    with kbc.connect_closing() as conn:
+        kb.create_board(slug="default", name="Test")
+        for i in range(3):
+            kb.create_task(conn, title=f"a{i}", assignee="alpha")
+        for i in range(3):
+            kb.create_task(conn, title=f"b{i}", assignee="beta")
+    with kbc.connect_closing() as conn:
+        res = kbd.dispatch_once(
+            conn, spawn_fn=_fake_spawn, dry_run=True,
+            max_in_progress_by_profile={"alpha": 1},
+        )
+    spawned = [s[1] for s in res.spawned]
+    assert spawned.count("alpha") == 1
+    assert spawned.count("beta") == 3  # no scalar and no beta override: uncapped
+
+
