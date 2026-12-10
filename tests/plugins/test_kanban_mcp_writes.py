@@ -57,11 +57,17 @@ CREATE TABLE tasks (
     workspace_kind TEXT, workspace_path TEXT, branch_name TEXT, tenant TEXT,
     consecutive_failures INTEGER DEFAULT 0, last_failure_error TEXT,
     block_kind TEXT, block_recurrences INTEGER DEFAULT 0, max_retries INTEGER,
-    last_heartbeat_at INTEGER
+    last_heartbeat_at INTEGER, model_override TEXT, provider_override TEXT,
+    reasoning_effort TEXT
 );
 CREATE TABLE task_links (
     parent_id TEXT NOT NULL, child_id TEXT NOT NULL,
     PRIMARY KEY (parent_id, child_id)
+);
+CREATE TABLE task_attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, filename TEXT,
+    stored_path TEXT, content_type TEXT, size INTEGER, uploaded_by TEXT,
+    created_at INTEGER
 );
 CREATE TABLE task_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,
@@ -584,3 +590,87 @@ def test_writes_refused_inside_a_kanban_card(srv, monkeypatch):
     out = json.loads(srv.kanban_edit("t_00000002", title="nope"))
     assert "default-profile operator surface" in out["refused"]
     assert json.loads(srv.kanban_reclaim("t_00000002"))["refused"].endswith("kanban_* tools")
+
+
+def test_set_model_and_reasoning_effort(srv, board):
+    out = json.loads(srv.kanban_set_model("t_00000002", model="deepseek-chat", provider="deepseek"))
+    row = _rows(board, "select model_override, provider_override from tasks where id='t_00000002'")[0]
+    assert out["written"] is True and row["model_override"] == "deepseek-chat"
+    assert row["provider_override"] == "deepseek"
+    refused = json.loads(srv.kanban_set_model("t_00000002", provider="x"))
+    assert "requires a model_override" in refused["refused"]
+    srv.kanban_set_model("t_00000002", model="")
+    row = _rows(board, "select model_override, provider_override from tasks where id='t_00000002'")[0]
+    assert row["model_override"] is None and row["provider_override"] is None
+    srv.kanban_set_reasoning_effort("t_00000002", effort="high")
+    assert _rows(board, "select reasoning_effort from tasks where id='t_00000002'")[0]["reasoning_effort"] == "high"
+    bad = json.loads(srv.kanban_set_reasoning_effort("t_00000002", effort="bogus"))
+    assert "reasoning_effort must be" in bad["refused"]
+
+
+def test_unlink_promotes_only_when_no_open_parent_remains(srv, board):
+    con = sqlite3.connect(board)
+    con.execute("update tasks set status='todo' where id='t_00000002'")
+    con.executemany(
+        "insert into task_links (parent_id, child_id) values (?, 't_00000002')",
+        [("t_00000003",), ("t_00000001",)])
+    con.commit()
+    con.close()
+    out = json.loads(srv.kanban_unlink("t_00000003", "t_00000002"))
+    assert out["removed"] is True and out["child_promoted"] is False  # t_00000001 still open
+    assert _rows(board, "select status from tasks where id='t_00000002'")[0]["status"] == "todo"
+    out = json.loads(srv.kanban_unlink("t_00000001", "t_00000002"))
+    assert out["removed"] is True and out["child_promoted"] is True
+    assert _rows(board, "select status from tasks where id='t_00000002'")[0]["status"] == "ready"
+
+
+def test_promote_refuses_open_parent(srv, board):
+    con = sqlite3.connect(board)
+    con.execute("update tasks set status='todo' where id='t_00000002'")
+    con.execute("insert into task_links (parent_id, child_id) values ('t_00000003', 't_00000002')")
+    con.commit()
+    con.close()
+    out = json.loads(srv.kanban_promote("t_00000002"))
+    assert out["refused"].startswith("unsatisfied parent dependencies")
+    assert out["open_parents"][0]["id"] == "t_00000003"
+
+
+def test_promote_clear_card_goes_ready(srv, board):
+    con = sqlite3.connect(board)
+    con.execute("update tasks set status='todo' where id='t_00000002'")
+    con.commit()
+    con.close()
+    out = json.loads(srv.kanban_promote("t_00000002", reason="operator unblock"))
+    assert out["written"] is True and out["status"] == "ready"
+    assert _rows(board, "select status from tasks where id='t_00000002'")[0]["status"] == "ready"
+
+
+def test_reopen_review_restores_implementer(srv, board):
+    con = sqlite3.connect(board)
+    con.execute("update tasks set status='review', assignee='reviewer' where id='t_00000002'")
+    con.execute(
+        "insert into task_events (task_id, kind, payload, created_at) values "
+        "('t_00000002', 'review_requested', ?, ?)",
+        (json.dumps({"implementer": "opencode"}), int(time.time())))
+    con.commit()
+    con.close()
+    out = json.loads(srv.kanban_reopen_review("t_00000002"))
+    assert out["written"] is True and out["status"] == "ready"
+    row = _rows(board, "select status, assignee from tasks where id='t_00000002'")[0]
+    assert row["status"] == "ready" and row["assignee"] == "opencode"
+
+
+def test_attach_rm_deletes_row_and_blob(srv, board, tmp_path):
+    blob = tmp_path / "evidence.bin"
+    blob.write_text("payload", encoding="utf-8")
+    con = sqlite3.connect(board)
+    cur = con.execute(
+        "insert into task_attachments (task_id, filename, stored_path, created_at) "
+        "values ('t_00000002', 'evidence.bin', ?, ?)", (str(blob), int(time.time())))
+    att_id = cur.lastrowid
+    con.commit()
+    con.close()
+    out = json.loads(srv.kanban_attach_rm(att_id))
+    assert out["removed"] is True and out["task_id"] == "t_00000002"
+    assert _rows(board, "select id from task_attachments where id=?", (att_id,)) == []
+    assert not blob.exists()

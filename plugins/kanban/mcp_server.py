@@ -1457,6 +1457,369 @@ def kanban_edit(task_id: str, title: Optional[str] = None, body: Optional[str] =
     return _json({"task_id": task_id, "written": True, "updated_fields": fields})
 
 
+# --- CLI-parity gaps: per-task overrides, links, promote, reopen, attachments
+
+# Mirror of hermes_constants.VALID_REASONING_EFFORTS (the venv cannot import it).
+_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+
+
+def _latest_event_payload(con, task_id: str, kind: str) -> dict:
+    row = con.execute(
+        "select payload from task_events where task_id = ? and kind = ? "
+        "order by id desc limit 1", (task_id, kind)).fetchone()
+    if row is None:
+        return {}
+    try:
+        payload = json.loads(row["payload"] or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _promote_if_ready(con, task_id: str, now: int) -> bool:
+    """Promote a todo/blocked task once its parents are all terminal (subset of
+    recompute_ready), unless sticky/failure-capped."""
+    row = con.execute(
+        "select status, consecutive_failures, max_retries from tasks where id = ?",
+        (task_id,)).fetchone()
+    if row is None or row["status"] not in ("todo", "blocked"):
+        return False
+    if row["status"] == "blocked" and _sticky_block(con, task_id):
+        return False
+    limit = row["max_retries"]
+    if limit is None:
+        limit = DEFAULT_FAILURE_LIMIT
+    if int(row["consecutive_failures"] or 0) >= int(limit):
+        return False
+    if _open_parents(con, task_id):
+        return False
+    con.execute("update tasks set status = 'ready' where id = ? and status = ?",
+                (task_id, row["status"]))
+    _insert_event(con, task_id, "promoted",
+                  {"status": "ready", "reason": "dependency_removed", "actor": "mcp"}, now)
+    return True
+
+
+def _close_open_run(con, task_id: str, now: int, note: str):
+    row = con.execute(
+        "select id from task_runs where task_id = ? and ended_at is null "
+        "order by id desc limit 1", (task_id,)).fetchone()
+    if row is None:
+        return None
+    con.execute(
+        "update task_runs set status = 'reclaimed', outcome = 'reclaimed', "
+        "summary = ?, ended_at = ? where id = ? and ended_at is null",
+        (note, now, row["id"]))
+    return row["id"]
+
+
+@mcp.tool()
+def kanban_set_model(task_id: str, model: str = "", provider: str = "") -> str:
+    """Set or clear a card's per-task model/provider override (mirror of
+    `kanban set-model`). Empty ``model`` clears both; a provider needs a model.
+    Applies on the next dispatch, so it is allowed while running.
+    """
+    guard = _require_operator("kanban_set_model")
+    if guard is not None:
+        return guard
+    if not re.fullmatch(r"t_[0-9a-f]+", task_id):
+        return _refuse("kanban_set_model", {
+            "refused": "malformed task_id (expected t_xxxxxxxx)", "task_id": task_id})
+    model_val = (model or "").strip() or None
+    provider_val = (provider or "").strip() or None
+    if provider_val and not model_val:
+        return _refuse("kanban_set_model", {
+            "refused": "provider_override requires a model_override", "task_id": task_id})
+    now = int(time.time())
+    con = _rw_connect(_kanban_db())
+    try:
+        con.execute("begin immediate")
+        pre = _preflight_rows(con, "id = ?", (task_id,))
+        if len(pre) != 1:
+            return _refuse("kanban_set_model", {
+                "refused": "no task matches the predicate", "matched_rows": len(pre)})
+        row = con.execute("select status from tasks where id = ?", (task_id,)).fetchone()
+        if row["status"] == "archived":
+            return _refuse("kanban_set_model", {
+                "refused": "cannot set model override on an archived task", "task_id": task_id})
+        con.execute("update tasks set model_override = ?, provider_override = ? where id = ?",
+                    (model_val, provider_val, task_id))
+        _insert_event(con, task_id, "model_override_set",
+                      {"model": model_val, "provider": provider_val, "actor": "mcp"}, now)
+        con.commit()
+    except sqlite3.Error as exc:
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        return _fail("kanban_set_model", exc)
+    finally:
+        con.close()
+    return _json({"task_id": task_id, "written": True, "model_override": model_val,
+                  "provider_override": provider_val})
+
+
+@mcp.tool()
+def kanban_set_reasoning_effort(task_id: str, effort: str = "") -> str:
+    """Set or clear a card's per-task reasoning effort (mirror of the kernel
+    ``set_reasoning_effort``). Empty = inherit the profile; ``none`` pins
+    thinking off; otherwise one of minimal/low/medium/high/xhigh/max/ultra.
+    """
+    guard = _require_operator("kanban_set_reasoning_effort")
+    if guard is not None:
+        return guard
+    if not re.fullmatch(r"t_[0-9a-f]+", task_id):
+        return _refuse("kanban_set_reasoning_effort", {
+            "refused": "malformed task_id (expected t_xxxxxxxx)", "task_id": task_id})
+    value = (effort or "").strip().lower()
+    if value and value != "none" and value not in _REASONING_EFFORTS:
+        return _refuse("kanban_set_reasoning_effort", {
+            "refused": f"reasoning_effort must be none or one of {list(_REASONING_EFFORTS)}",
+            "task_id": task_id})
+    stored = value or None
+    now = int(time.time())
+    con = _rw_connect(_kanban_db())
+    try:
+        con.execute("begin immediate")
+        pre = _preflight_rows(con, "id = ?", (task_id,))
+        if len(pre) != 1:
+            return _refuse("kanban_set_reasoning_effort", {
+                "refused": "no task matches the predicate", "matched_rows": len(pre)})
+        row = con.execute("select status from tasks where id = ?", (task_id,)).fetchone()
+        if row["status"] == "archived":
+            return _refuse("kanban_set_reasoning_effort", {
+                "refused": "cannot set reasoning effort on an archived task", "task_id": task_id})
+        con.execute("update tasks set reasoning_effort = ? where id = ?", (stored, task_id))
+        _insert_event(con, task_id, "reasoning_effort_set",
+                      {"reasoning_effort": stored, "actor": "mcp"}, now)
+        con.commit()
+    except sqlite3.Error as exc:
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        return _fail("kanban_set_reasoning_effort", exc)
+    finally:
+        con.close()
+    return _json({"task_id": task_id, "written": True, "reasoning_effort": stored})
+
+
+@mcp.tool()
+def kanban_unlink(parent_id: str, child_id: str) -> str:
+    """Remove a parent->child dependency (mirror of `kanban unlink`), then
+    promote the child if its remaining parents are all terminal.
+    """
+    guard = _require_operator("kanban_unlink")
+    if guard is not None:
+        return guard
+    for name, value in (("parent_id", parent_id), ("child_id", child_id)):
+        if not re.fullmatch(r"t_[0-9a-f]+", value or ""):
+            return _refuse("kanban_unlink", {
+                "refused": f"malformed {name} (expected t_xxxxxxxx)", name: value})
+    now = int(time.time())
+    con = _rw_connect(_kanban_db())
+    promoted = False
+    try:
+        con.execute("begin immediate")
+        pre = _preflight_rows(con, "id IN (?, ?)", (parent_id, child_id))
+        if len(pre) != 2:
+            return _refuse("kanban_unlink", {
+                "refused": "both ids must exist", "matched_rows": len(pre),
+                "matched_ids": [r["id"] for r in pre]})
+        cur = con.execute(
+            "delete from task_links where parent_id = ? and child_id = ?",
+            (parent_id, child_id))
+        if cur.rowcount < 1:
+            return _refuse("kanban_unlink", {
+                "refused": "link not found", "parent_id": parent_id, "child_id": child_id})
+        _insert_event(con, child_id, "unlinked",
+                      {"parent": parent_id, "child": child_id, "actor": "mcp"}, now)
+        promoted = _promote_if_ready(con, child_id, now)
+        con.commit()
+    except sqlite3.Error as exc:
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        return _fail("kanban_unlink", exc)
+    finally:
+        con.close()
+    return _json({"parent_id": parent_id, "child_id": child_id, "removed": True,
+                  "child_promoted": promoted})
+
+
+@mcp.tool()
+def kanban_promote(task_id: str, reason: str = "", dry_run: bool = False) -> str:
+    """Manually promote a todo/blocked card to ready (mirror of `kanban promote`).
+    Refused while a parent is unfinished; ``dry_run`` validates only.
+    """
+    guard = _require_operator("kanban_promote")
+    if guard is not None:
+        return guard
+    if not re.fullmatch(r"t_[0-9a-f]+", task_id):
+        return _refuse("kanban_promote", {
+            "refused": "malformed task_id (expected t_xxxxxxxx)", "task_id": task_id})
+    now = int(time.time())
+    con = _rw_connect(_kanban_db())
+    try:
+        con.execute("begin immediate")
+        pre = _preflight_rows(con, "id = ?", (task_id,))
+        if len(pre) != 1:
+            return _refuse("kanban_promote", {
+                "refused": "no task matches the predicate", "matched_rows": len(pre)})
+        row = con.execute("select status from tasks where id = ?", (task_id,)).fetchone()
+        cur_status = row["status"]
+        if cur_status not in ("todo", "blocked"):
+            return _refuse("kanban_promote", {
+                "refused": f"task is {cur_status!r}; promote only applies to todo/blocked",
+                "task_id": task_id})
+        opens = _open_parents(con, task_id)
+        if opens:
+            return _refuse("kanban_promote", {
+                "refused": "unsatisfied parent dependencies (complete the parents or unlink)",
+                "task_id": task_id,
+                "open_parents": [{"id": p["id"], "status": p["status"]} for p in opens]})
+        if dry_run:
+            con.rollback()
+            return _json({"task_id": task_id, "would_promote_to": "ready", "dry_run": True})
+        cur = con.execute(
+            "update tasks set status = 'ready' where id = ? and status in ('todo', 'blocked')",
+            (task_id,))
+        if cur.rowcount != 1:
+            con.rollback()
+            return _refuse("kanban_promote", {"refused": "status changed during promotion"})
+        _insert_event(con, task_id, "promoted_manual",
+                      {"actor": "mcp", "reason": reason or None}, now)
+        con.commit()
+    except sqlite3.Error as exc:
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        return _fail("kanban_promote", exc)
+    finally:
+        con.close()
+    return _json({"task_id": task_id, "written": True, "status": "ready"})
+
+
+@mcp.tool()
+def kanban_reopen_review(task_id: str) -> str:
+    """Send a review card back to re-run (mirror of `kanban reopen-review`):
+    ``review`` -> ready/todo (parent re-gated), restoring the implementer from
+    the ``review_requested`` event and closing any leaked reviewer run.
+    """
+    guard = _require_operator("kanban_reopen_review")
+    if guard is not None:
+        return guard
+    if not re.fullmatch(r"t_[0-9a-f]+", task_id):
+        return _refuse("kanban_reopen_review", {
+            "refused": "malformed task_id (expected t_xxxxxxxx)", "task_id": task_id})
+    now = int(time.time())
+    con = _rw_connect(_kanban_db())
+    run_closed = None
+    prev_pid = prev_lock = prev_started = None
+    landing = None
+    try:
+        con.execute("begin immediate")
+        pre = _preflight_rows(con, "id = ?", (task_id,))
+        if len(pre) != 1:
+            return _refuse("kanban_reopen_review", {
+                "refused": "no task matches the predicate", "matched_rows": len(pre)})
+        row = con.execute(
+            "select status, worker_pid, claim_lock, worker_started_at from tasks where id = ?",
+            (task_id,)).fetchone()
+        if row["status"] != "review":
+            return _refuse("kanban_reopen_review", {
+                "refused": f"task is {row['status']!r}; reopen-review only applies to 'review'",
+                "task_id": task_id})
+        prev_pid, prev_lock, prev_started = (
+            row["worker_pid"], row["claim_lock"], row["worker_started_at"])
+        run_closed = _close_open_run(con, task_id, now, "invariant recovery on review reopen via mcp")
+        landing = "todo" if _open_parents(con, task_id) else "ready"
+        handoff = _latest_event_payload(con, task_id, "review_requested")
+        implementer = handoff.get("implementer")
+        implementer = (implementer.strip() if isinstance(implementer, str)
+                       and implementer.strip() else None)
+        set_sql = ("update tasks set status = ?, current_run_id = NULL, claim_lock = NULL, "
+                   "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL")
+        params: list[Any] = [landing]
+        if implementer:
+            set_sql += ", assignee = ?"
+            params.append(implementer)
+        params.append(task_id)
+        cur = con.execute(set_sql + " where id = ? and status = 'review'", params)
+        if cur.rowcount != 1:
+            con.rollback()
+            return _refuse("kanban_reopen_review", {"refused": "review reopen raced another writer"})
+        _insert_event(con, task_id, "review_reopened",
+                      {"status": landing, "implementer": implementer, "actor": "mcp"}, now)
+        con.commit()
+    except sqlite3.Error as exc:
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        return _fail("kanban_reopen_review", exc)
+    finally:
+        con.close()
+
+    signalled = False
+    if prev_pid:
+        signalled = _signal_worker(int(prev_pid), prev_lock or "", prev_started)
+    scope_stopped = _stop_scope(task_id, run_closed)
+    return _json({"task_id": task_id, "written": True, "status": landing,
+                  "worker_signalled": signalled, "scope_stopped": scope_stopped})
+
+
+@mcp.tool()
+def kanban_attach_rm(attachment_id: int) -> str:
+    """Delete a task attachment by id (mirror of `kanban attach-rm`); removes
+    the stored blob when no other attachment references it.
+    """
+    guard = _require_operator("kanban_attach_rm")
+    if guard is not None:
+        return guard
+    try:
+        att_id = int(attachment_id)
+    except (TypeError, ValueError):
+        return _refuse("kanban_attach_rm", {"refused": "attachment_id must be an integer"})
+    now = int(time.time())
+    con = _rw_connect(_kanban_db())
+    att = None
+    shared_blob = True
+    try:
+        con.execute("begin immediate")
+        att = con.execute(
+            "select id, task_id, filename, stored_path from task_attachments where id = ?",
+            (att_id,)).fetchone()
+        if att is None:
+            return _refuse("kanban_attach_rm", {"refused": "no attachment with that id",
+                                                "attachment_id": att_id})
+        con.execute("delete from task_attachments where id = ?", (att_id,))
+        shared_blob = con.execute(
+            "select 1 from task_attachments where stored_path = ? limit 1",
+            (att["stored_path"],)).fetchone() is not None
+        _insert_event(con, att["task_id"], "attachment_removed",
+                      {"filename": att["filename"], "actor": "mcp"}, now)
+        con.commit()
+    except sqlite3.Error as exc:
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        return _fail("kanban_attach_rm", exc)
+    finally:
+        con.close()
+    if not shared_blob and att["stored_path"]:
+        try:
+            Path(att["stored_path"]).unlink()
+        except OSError:
+            pass
+    return _json({"attachment_id": att_id, "task_id": att["task_id"],
+                  "filename": att["filename"], "removed": True,
+                  "blob_removed": not shared_blob})
+
+
 if __name__ == "__main__":
     _log("serving kanban tools (reads + guarded writes) on stdio")
     mcp.run(transport="stdio")
