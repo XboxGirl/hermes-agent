@@ -58,13 +58,24 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 from mcp.server.mcpserver import MCPServer  # mcp 2.x: FastMCP -> MCPServer
+from mcp_types import ToolAnnotations
+from pydantic import Field
 
 DEFAULT_FAILURE_LIMIT = 2
 MAX_SUMMARY_CHARS = 4000
 MAX_RESULT_CHARS = 20000
+
+# Tool hints shown to the agent so it can pick readers vs writers safely.
+_READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
+_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
+_DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False)
+
+# Reusable parameter descriptions (kept short: they appear in the input schema).
+P_TASK = Annotated[str, Field(description="Task id, e.g. t_1a2b3c4d")]
+P_REASON = Annotated[str, Field(description="Human-readable reason recorded on the event log")]
 
 
 def _hermes_home() -> str:
@@ -262,9 +273,15 @@ def _live_opencode_process(task_id: str) -> bool:
     return False
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ)
 def kanban_board_summary() -> str:
-    """Status counts, open cards, and active task runs (ages in minutes)."""
+    """Read-only board overview: per-status counts, current open cards (running
+    first), and active task runs with age in minutes.
+
+    Use for a quick \"what is on the board / what is still running\" check before
+    deciding what to inspect or unblock.
+    Returns JSON: {"status_counts": {status: n}, "open_cards": [...], "active_runs": [...]}.
+    """
     try:
         con = _ro_connect(_kanban_db())
         try:
@@ -293,10 +310,20 @@ def kanban_board_summary() -> str:
         return _fail("kanban_board_summary", exc)
 
 
-@mcp.tool()
-def kanban_comments(task_id: str, limit: int = 5,
-                    comment_id: Optional[int] = None) -> str:
-    """Newest `limit` comments for a task, or one exact comment via comment_id."""
+@mcp.tool(annotations=_READ)
+def kanban_comments(
+    task_id: Annotated[str, Field(description="Task id, e.g. t_1a2b3c4d")],
+    limit: Annotated[int, Field(description="Newest N comments to return (1-50, default 5)")] = 5,
+    comment_id: Annotated[Optional[int], Field(
+        description="Return exactly this comment id (task-scoped) instead of the newest N")] = None,
+) -> str:
+    """Read a card's comment thread — newest `limit` comments, or one exact
+    `comment_id` (must belong to `task_id`).
+
+    Comments are how operators/orchestrators record decisions and handoffs, so
+    check them before acting on a card.
+    Returns JSON list of {"id", "author", "body", "created_at"}.
+    """
     try:
         con = _ro_connect(_kanban_db())
         try:
@@ -320,9 +347,14 @@ def kanban_comments(task_id: str, limit: int = 5,
         return _fail("kanban_comments", exc)
 
 
-@mcp.tool()
-def kanban_runs(task_id: str) -> str:
-    """All task_runs for a card, with run age and live opencode process check."""
+@mcp.tool(annotations=_READ)
+def kanban_runs(task_id: P_TASK) -> str:
+    """Read every run (attempt) for a card, newest first, with age and whether a
+    live `opencode` process is currently serving it.
+
+    Use to see retries/failures and whether a worker is actually alive.
+    Returns JSON: {"task_id", "runs": [...], "live_opencode_process": bool}.
+    """
     try:
         con = _ro_connect(_kanban_db())
         try:
@@ -344,13 +376,15 @@ def kanban_runs(task_id: str) -> str:
                   "live_opencode_process": _live_opencode_process(task_id)})
 
 
-@mcp.tool()
-def kanban_session_progress(task_id: str) -> str:
-    """Newest opencode session for a card: messages, todo, tokens/cost, and a
-    short transcript tail (recent assistant text + tool calls).
+@mcp.tool(annotations=_READ)
+def kanban_session_progress(task_id: P_TASK) -> str:
+    """Read the newest opencode session for a card: message count, latest todo
+    snapshot, session token totals + cost, and a short transcript tail (recent
+    assistant text and the last tool calls/commands).
 
-    Answers "what is this worker doing / why is it stuck" without opening the
-    session DB by hand.
+    Use when a worker looks stuck or wrong — it answers \"what is it doing / why
+    is it blocked\" without opening the session DB by hand.
+    Returns JSON with session_tokens, session_cost, recent_text, recent_tools, etc.
     """
     if not re.fullmatch(r"t_[0-9a-f]+", task_id):
         return _json({"error": "malformed task_id (expected t_xxxxxxxx)"})
@@ -433,9 +467,14 @@ def kanban_session_progress(task_id: str) -> str:
         return _fail("kanban_session_progress", exc)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ)
 def kanban_cron_list() -> str:
-    """Read-only mirror of the cron jobs: schedule, liveness, last status."""
+    """Read-only mirror of the Hermes cron jobs: display schedule, enabled/paused,
+    next run time, and last status.
+
+    Returns JSON: list of {"id","name","schedule_display","enabled","paused",
+    "next_run_at","last_status"} (or {"error": ...} when no jobs file).
+    """
     if not os.path.exists(_cron_jobs()):
         return _json({"error": f"no cron jobs file at {_cron_jobs()}"})
     try:
@@ -453,16 +492,24 @@ def kanban_cron_list() -> str:
     return _json(out)
 
 
-@mcp.tool()
-def kanban_query(shape: str, task_id: str = "", status: str = "",
-                 assignee: str = "", text: str = "", limit: int = 50) -> str:
-    """Parameterised read over tasks/task_runs/task_events.
+@mcp.tool(annotations=_READ)
+def kanban_query(
+    shape: Annotated[str, Field(description=(
+        "Fixed query template: board_counts, by_id, by_status, by_assignee, "
+        "by_text, recent_completed, events, or runs"))],
+    task_id: Annotated[str, Field(description="Task id (required for by_id/events/runs)")] = "",
+    status: Annotated[str, Field(description="Status filter for by_status (e.g. running, blocked)")] = "",
+    assignee: Annotated[str, Field(description="Profile/assignee filter for by_assignee")] = "",
+    text: Annotated[str, Field(description="Substring for by_text (title/body LIKE, escaped)")] = "",
+    limit: Annotated[int, Field(description="Max rows to return (1-500, default 50)")] = 50,
+) -> str:
+    """Parameterised read over tasks / task_runs / task_events (and board counts).
 
-    `shape` selects one fixed query template; caller values are bound with ?,
-    never interpolated into SQL. Shapes: board_counts, by_id, by_status,
-    by_assignee, by_text (title/body substring), recent_completed, events, runs.
-    Replaces every inline `python3 -c "sqlite3..."` board scan (board sweeps,
-    duplicate-successor guards, priority ordering).
+    `shape` selects one fixed template; values are bound with ? (no free-form SQL).
+    Required per shape: task_id for by_id/events/runs; status for by_status;
+    assignee for by_assignee; text for by_text. limit applies to row shapes.
+    Use this instead of ad-hoc shell sqlite scans (sweeps, duplicate guards).
+    Returns JSON: {"shape", "count", "rows"} or {"shape","counts"} for board_counts.
     """
     spec = _QUERY_SHAPES.get(shape)
     if spec is None:
@@ -503,13 +550,19 @@ def kanban_query(shape: str, task_id: str = "", status: str = "",
     return _json({"shape": shape, "count": len(out), "rows": out})
 
 
-@mcp.tool()
-def kanban_events_since(task_id: str, after_event_id: int = 0, limit: int = 50) -> str:
-    """Events for one card with ``id > after_event_id``, ascending.
+@mcp.tool(annotations=_READ)
+def kanban_events_since(
+    task_id: P_TASK,
+    after_event_id: Annotated[int, Field(
+        description="Return events with id strictly greater than this; use the previous next_after")] = 0,
+    limit: Annotated[int, Field(description="Max events (1-500, default 50)")] = 50,
+) -> str:
+    """Read a card's event stream incrementally (ascending id) for watch loops.
 
-    A cursor for orchestrator watch loops: ``kanban_show`` only returns the last
-    50 events, so poll this with the previous ``next_after`` to follow a card
-    without re-reading the whole stream.
+    `kanban_show` only returns the last 50 events; call this with the previous
+    `next_after` to follow a card without re-reading. Use to detect claimed/
+    blocked/completed/status transitions since you last looked.
+    Returns JSON: {"task_id","after_event_id","count","next_after","events":[...]}.
     """
     if not re.fullmatch(r"t_[0-9a-f]+", task_id):
         return _refuse("kanban_events_since", {
@@ -624,13 +677,19 @@ def _diag_leftover_scopes(con) -> list:
     return out
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ)
 def kanban_diagnostics() -> str:
-    """Board-safety sweep: stale claims, dead-but-running, blocked loops, and
-    leftover ``hermes-worker-*`` scopes with live detached compute.
+    """Read-only board-safety sweep. Reports four categories:
+    - stale_claims: running cards whose claim TTL expired (with worker_alive);
+    - dead_running: running cards whose worker PID is gone;
+    - blocked_loops: status triage, or blocked with recurrences >= 2;
+    - leftover_scopes: ended runs whose hermes-worker-* cgroup still has live PIDs
+      (detached compute that outlived its worker).
 
-    Mirrors ``hermes kanban diagnostics`` plus the host-side scope check the
-    kernel CLI cannot see.
+    Use this first when the board looks stuck; it also surfaces the host-side
+    leftovers the CLI diagnostics cannot see.
+    Returns JSON: {"stale_claims", "dead_running", "blocked_loops",
+    "leftover_scopes", "counts"}.
     """
     now = int(time.time())
     try:
@@ -1149,11 +1208,21 @@ def _reclaim_in_txn(con, task_id: str, reason: str, now: int):
     }
 
 
-@mcp.tool()
-def kanban_update_status(task_id: str, new_status: str, result: str = "",
-                         reason: str = "", dry_run: bool = False,
-                         allow_empty_result: bool = False,
-                         force: bool = False) -> str:
+@mcp.tool(annotations=_WRITE)
+def kanban_update_status(
+    task_id: P_TASK,
+    new_status: Annotated[str, Field(description=(
+        "Target status: triage, todo, scheduled, ready, blocked, review, done, or archived"))],
+    result: Annotated[str, Field(
+        description="Completion evidence, written when moving to done (required unless allowed empty)")] = "",
+    reason: Annotated[str, Field(
+        description="Reason recorded on the audit event; required to force a live claim")] = "",
+    dry_run: Annotated[bool, Field(description="Validate and return the plan without writing")] = False,
+    allow_empty_result: Annotated[bool, Field(
+        description="Permit done with no result when reason is non-empty")] = False,
+    force: Annotated[bool, Field(
+        description="Operator override of a live worker claim (needs reason)")] = False,
+) -> str:
     """Transition ONE task by exact id to an allowed status (single-row write).
 
     Guards, in order: task must exist; affected-row preflight and every further
@@ -1175,6 +1244,11 @@ def kanban_update_status(task_id: str, new_status: str, result: str = "",
     worker it stopped, promotes freed children, and reaps a managed scratch
     workspace on archive. completed_at is type-checked to be a unix INT before
     commit. dry_run=True reports the plan without writing.
+
+    Returns JSON: {"task_id","from_status","to_status","effective_status",
+    "completed_at","run_closed","claim_cleared","worker_signalled",
+    "scope_stopped","children_promoted","workspace_reaped","written"} or
+    {"refused": "..."} with the reason/or the failing guard.
     """
     guard = _require_operator("kanban_update_status")
     if guard is not None:
@@ -1273,13 +1347,20 @@ def kanban_update_status(task_id: str, new_status: str, result: str = "",
                   "workspace_reaped": workspace_reaped})
 
 
-@mcp.tool()
-def kanban_reclaim(task_id: str, reason: str = "", dry_run: bool = False) -> str:
-    """Operator reclaim of a running / leaked claim (mirror of `kanban reclaim`).
+@mcp.tool(annotations=_WRITE)
+def kanban_reclaim(
+    task_id: P_TASK,
+    reason: Annotated[str, Field(description="Why the run is being reclaimed (audit event)")] = "",
+    dry_run: Annotated[bool, Field(description="Return the retry status without stopping anything")] = False,
+) -> str:
+    """Release a running/leaked claim so the dispatcher can re-spawn cleanly.
 
-    Stops the host-local worker and the run's transient scope, closes the active
-    run as ``reclaimed``, restores ``ready`` (or ``review`` for a reviewer run),
-    and resets the failure budget so the dispatcher re-spawns cleanly.
+    Stops the host-local worker and the run's transient systemd scope, closes the
+    active run as ``reclaimed``, restores ``ready`` (or ``review`` for a reviewer
+    run), and resets the failure budget. Use to recover a wedged worker; refuse
+    nothing here except a non-running, claim-less card.
+    Returns JSON: {"task_id","written","retry_status","run_closed",
+    "worker_signalled","scope_stopped"} or {"refused": "..."}.
     """
     guard = _require_operator("kanban_reclaim")
     if guard is not None:
@@ -1334,12 +1415,20 @@ def kanban_reclaim(task_id: str, reason: str = "", dry_run: bool = False) -> str
                   "worker_signalled": signalled, "scope_stopped": scope_stopped})
 
 
-@mcp.tool()
-def kanban_assign(task_id: str, assignee: str = "", reclaim: bool = False) -> str:
-    """Assign or clear a card's assignee (mirror of `kanban assign`).
+@mcp.tool(annotations=_WRITE)
+def kanban_assign(
+    task_id: P_TASK,
+    assignee: Annotated[str, Field(
+        description="Profile name to route the card to; empty string unassigns")] = "",
+    reclaim: Annotated[bool, Field(
+        description="Stop the current worker/scope first (required for a live-claimed running card)")] = False,
+) -> str:
+    """Assign or clear a card's assignee (route it to a Hermes profile).
 
     A live-claimed ``running`` card refuses unless ``reclaim=True`` (which stops
-    the old worker/scope first). Empty ``assignee`` unassigns.
+    the old worker + run scope first). Empty ``assignee`` unassigns.
+    Returns JSON: {"task_id","assignee","written","reclaimed",
+    "worker_signalled","scope_stopped"} or {"refused": "..."}.
     """
     guard = _require_operator("kanban_assign")
     if guard is not None:
@@ -1400,13 +1489,17 @@ def kanban_assign(task_id: str, assignee: str = "", reclaim: bool = False) -> st
                   "scope_stopped": scope_stopped})
 
 
-@mcp.tool()
-def kanban_edit(task_id: str, title: Optional[str] = None, body: Optional[str] = None,
-                priority: Optional[int] = None) -> str:
-    """Edit a card's title, body, or priority (mirror of `kanban edit`).
+@mcp.tool(annotations=_WRITE)
+def kanban_edit(
+    task_id: P_TASK,
+    title: Annotated[Optional[str], Field(description="New title (non-empty); omit to leave")] = None,
+    body: Annotated[Optional[str], Field(description="New full card body; omit to leave")] = None,
+    priority: Annotated[Optional[int], Field(description="New integer priority; omit to leave")] = None,
+) -> str:
+    """Edit a card's title, body, or priority (metadata only; no status change).
 
-    Status/triage changes go through ``kanban_update_status``; this touches only
-    editable fields.
+    Status/triage moves go through ``kanban_update_status``. Returns JSON:
+    {"task_id","written","updated_fields":[...]} or {"refused": "..."}.
     """
     guard = _require_operator("kanban_edit")
     if guard is not None:
@@ -1513,11 +1606,20 @@ def _close_open_run(con, task_id: str, now: int, note: str):
     return row["id"]
 
 
-@mcp.tool()
-def kanban_set_model(task_id: str, model: str = "", provider: str = "") -> str:
-    """Set or clear a card's per-task model/provider override (mirror of
-    `kanban set-model`). Empty ``model`` clears both; a provider needs a model.
-    Applies on the next dispatch, so it is allowed while running.
+@mcp.tool(annotations=_WRITE)
+def kanban_set_model(
+    task_id: P_TASK,
+    model: Annotated[str, Field(
+        description="Model id override; empty string clears model AND provider")] = "",
+    provider: Annotated[str, Field(
+        description="Provider override; requires a non-empty model")] = "",
+) -> str:
+    """Set or clear a card's per-task model/provider override.
+
+    Empty ``model`` clears both; a provider needs a model. Applies on the NEXT
+    dispatch, so it is allowed while running (rate-limit recovery: set, reclaim).
+    Refused on archived cards. Returns JSON: {"task_id","written",
+    "model_override","provider_override"} or {"refused": "..."}.
     """
     guard = _require_operator("kanban_set_model")
     if guard is not None:
@@ -1559,11 +1661,18 @@ def kanban_set_model(task_id: str, model: str = "", provider: str = "") -> str:
                   "provider_override": provider_val})
 
 
-@mcp.tool()
-def kanban_set_reasoning_effort(task_id: str, effort: str = "") -> str:
-    """Set or clear a card's per-task reasoning effort (mirror of the kernel
-    ``set_reasoning_effort``). Empty = inherit the profile; ``none`` pins
-    thinking off; otherwise one of minimal/low/medium/high/xhigh/max/ultra.
+@mcp.tool(annotations=_WRITE)
+def kanban_set_reasoning_effort(
+    task_id: P_TASK,
+    effort: Annotated[str, Field(description=(
+        "Reasoning effort: empty=inherit profile, none=thinking off, or "
+        "minimal/low/medium/high/xhigh/max/ultra"))] = "",
+) -> str:
+    """Set or clear a card's per-task reasoning effort.
+
+    Empty = inherit the profile; ``none`` pins thinking off; otherwise one of
+    minimal/low/medium/high/xhigh/max/ultra. Refused on archived cards.
+    Returns JSON: {"task_id","written","reasoning_effort"} or {"refused": "..."}.
     """
     guard = _require_operator("kanban_set_reasoning_effort")
     if guard is not None:
@@ -1604,10 +1713,18 @@ def kanban_set_reasoning_effort(task_id: str, effort: str = "") -> str:
     return _json({"task_id": task_id, "written": True, "reasoning_effort": stored})
 
 
-@mcp.tool()
-def kanban_unlink(parent_id: str, child_id: str) -> str:
-    """Remove a parent->child dependency (mirror of `kanban unlink`), then
-    promote the child if its remaining parents are all terminal.
+@mcp.tool(annotations=_WRITE)
+def kanban_unlink(
+    parent_id: Annotated[str, Field(description="Parent task id the edge comes from")],
+    child_id: Annotated[str, Field(description="Child task id the edge pointed at")],
+) -> str:
+    """Remove a parent->child dependency edge.
+
+    After removal the child is promoted to ready if its REMAINING parents are all
+    terminal (otherwise it stays todo/blocked). Use to unblock a child gated on
+    a parent you no longer require.
+    Returns JSON: {"parent_id","child_id","removed","child_promoted"} or
+    {"refused": "..."}.
     """
     guard = _require_operator("kanban_unlink")
     if guard is not None:
@@ -1648,10 +1765,18 @@ def kanban_unlink(parent_id: str, child_id: str) -> str:
                   "child_promoted": promoted})
 
 
-@mcp.tool()
-def kanban_promote(task_id: str, reason: str = "", dry_run: bool = False) -> str:
-    """Manually promote a todo/blocked card to ready (mirror of `kanban promote`).
-    Refused while a parent is unfinished; ``dry_run`` validates only.
+@mcp.tool(annotations=_WRITE)
+def kanban_promote(
+    task_id: P_TASK,
+    reason: Annotated[str, Field(description="Reason recorded on the promoted_manual event")] = "",
+    dry_run: Annotated[bool, Field(description="Validate only; return whether it would promote")] = False,
+) -> str:
+    """Manually promote a todo/blocked card to ready (operator recovery path).
+
+    Refused while any parent is unfinished (the ready->running claim re-checks
+    parents, so promotion cannot bypass them) or if the card is not todo/blocked.
+    dry_run validates only. Returns JSON: {"task_id","written","status":"ready"}
+    or {"refused": "..."} (with open_parents when gated).
     """
     guard = _require_operator("kanban_promote")
     if guard is not None:
@@ -1702,11 +1827,15 @@ def kanban_promote(task_id: str, reason: str = "", dry_run: bool = False) -> str
     return _json({"task_id": task_id, "written": True, "status": "ready"})
 
 
-@mcp.tool()
-def kanban_reopen_review(task_id: str) -> str:
-    """Send a review card back to re-run (mirror of `kanban reopen-review`):
-    ``review`` -> ready/todo (parent re-gated), restoring the implementer from
-    the ``review_requested`` event and closing any leaked reviewer run.
+@mcp.tool(annotations=_WRITE)
+def kanban_reopen_review(task_id: P_TASK) -> str:
+    """Send a card in ``review`` back to its implementer to re-run.
+
+    ``review`` -> ready (or todo when parents are unfinished); restores the
+    implementer from the ``review_requested`` event, closes any leaked reviewer
+    run and stops its scope. Refused unless the card is in ``review``.
+    Returns JSON: {"task_id","written","status","worker_signalled",
+    "scope_stopped"} or {"refused": "..."}.
     """
     guard = _require_operator("kanban_reopen_review")
     if guard is not None:
@@ -1771,10 +1900,15 @@ def kanban_reopen_review(task_id: str) -> str:
                   "worker_signalled": signalled, "scope_stopped": scope_stopped})
 
 
-@mcp.tool()
-def kanban_attach_rm(attachment_id: int) -> str:
-    """Delete a task attachment by id (mirror of `kanban attach-rm`); removes
-    the stored blob when no other attachment references it.
+@mcp.tool(annotations=_DESTRUCTIVE)
+def kanban_attach_rm(
+    attachment_id: Annotated[int, Field(description="Numeric attachment id (from the attachments list)")],
+) -> str:
+    """Delete a task attachment by id; removes the stored blob when no other
+    attachment references it.
+
+    Returns JSON: {"attachment_id","task_id","filename","removed",
+    "blob_removed"} or {"refused": "..."}.
     """
     guard = _require_operator("kanban_attach_rm")
     if guard is not None:
